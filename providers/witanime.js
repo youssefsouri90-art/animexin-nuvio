@@ -1,16 +1,17 @@
 /**
- * WitAnime (witanime.site) - Nuvio provider  v0.2.0
+ * WitAnime (witanime.site) - Nuvio provider  v0.3.0
  * Flow: search -> /watch/<slug>/<ep> (csrf+cookies) -> POST .../sources -> POST /watch/stream-source/<token>
  *   -> GET /watch/stream-gate/<token> (302 to the host) -> host extractor (mp4upload, mediafire)
- * v0.2.0: compact title match (Mushishi vs Mushi-Shi), quality-first unlock order,
+ * v0.3.0: compact title match (Mushishi vs Mushi-Shi), quality-first unlock order,
  *         retry on 429, SHOW_ERRORS entry so you can see the reason inside Nuvio.
  */
 const SITE = 'https://witanime.site';
 const TMDB_KEY = '4d15cca3b68f75e9a08080dbe6a0568b';
-const VER = '0.2.0';
+const VER = '0.3.0';
 const DEBUG = false;
 const SHOW_ERRORS = true;   // when nothing is found, return one fake entry whose name explains why (set false when done)
-const MAX_UNLOCKS = 8;      // site limit is ~20 requests/minute
+const MAX_UNLOCKS = 6;      // site limit is ~20 requests/minute (each unlock = 2 requests)
+const MAX_GENERIC = 2;      // unlock budget for hosts without a dedicated extractor
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const CH = {
@@ -199,21 +200,33 @@ async function getSources(s) {
 async function unlock(s, token, download) {
   const base = download ? 'download' : 'stream';
   const r1 = await req(SITE + '/watch/' + base + '-source/' + token, { method: 'POST', headers: apiHeaders(s.csrf, s.url) });
-  if (!r1.ok) throw new Error(base + '-source HTTP ' + r1.status);
+  let b1 = ''; try { b1 = await r1.text(); } catch (e) {}
+  if (!r1.ok) throw new Error(base + '-source HTTP ' + r1.status + ' ' + b1.replace(/\s+/g, ' ').slice(0, 40));
+  // some responses may already carry the final link
+  let direct = null; try { const j = JSON.parse(b1); direct = j && (j.url || j.link || j.redirect); } catch (e) {}
   const gate = SITE + '/watch/' + base + '-gate/' + token;
-  const gh = docHeaders(null);
-  gh['Sec-Fetch-Dest'] = 'iframe'; gh['Sec-Fetch-Site'] = 'same-origin'; delete gh['Sec-Fetch-User'];
-  const res = await req(gate, { redirect: 'manual', headers: gh });
-  let loc = res.headers && res.headers.get && res.headers.get('location');
-  let body = null;
-  if (!loc) {
-    try { body = await res.text(); } catch (e) { body = ''; }
-    const mr = /http-equiv="refresh"[^>]*url='([^']+)'/i.exec(body || '');
-    if (mr) loc = mr[1].replace(/&amp;/g, '&');
+  const variants = [
+    function () { const h = docHeaders(null); h['Sec-Fetch-Dest'] = 'iframe'; h['Sec-Fetch-Site'] = 'same-origin'; delete h['Sec-Fetch-User']; return h; },
+    function () { const h = docHeaders(s.url); h['Sec-Fetch-Dest'] = 'iframe'; delete h['Sec-Fetch-User']; return h; },
+    function () { return docHeaders(s.url); }
+  ];
+  let lastStatus = 0;
+  for (let v = 0; v < variants.length; v++) {
+    const res = await req(gate, { redirect: 'manual', headers: variants[v]() });
+    lastStatus = res.status;
+    let loc = res.headers && res.headers.get && res.headers.get('location');
+    let body = null;
+    if (!loc) {
+      try { body = await res.text(); } catch (e) { body = ''; }
+      const mr = /http-equiv="refresh"[^>]*url='([^']+)'/i.exec(body || '');
+      if (mr) loc = mr[1].replace(/&amp;/g, '&');
+    }
+    if (!loc && res.url && res.url !== gate) loc = res.url;
+    if (loc) return { url: loc, body: body };
+    if (res.status !== 404) break;
   }
-  if (!loc && res.url && res.url !== gate) loc = res.url;
-  if (!loc) throw new Error('gate no redirect (' + res.status + ')');
-  return { url: loc, body: body };
+  if (direct && /^https?:/.test(direct)) return { url: direct, body: null };
+  throw new Error('gate ' + lastStatus + ' src:' + b1.replace(/\s+/g, ' ').slice(0, 40));
 }
 
 /* ---------- host extractors ---------- */
@@ -240,7 +253,81 @@ async function extractMediafire(url) {
   if (!/^https?:\/\//.test(link)) { const m = /https?:\/\/download\d*\.mediafire\.com\/[^\s"'<>]+/.exec(html); link = m ? m[0] : ''; }
   return link ? { url: link.replace(/&amp;/g, '&'), headers: { 'User-Agent': UA, 'Referer': 'https://www.mediafire.com/' } } : null;
 }
-const EXTRACTORS = { mp4upload: extractMp4Upload, mediafire: extractMediafire };
+/* ---------- videa.hu (same scheme as yt-dlp's VideaIE) ---------- */
+const VIDEA_SECRET = 'xHb0ZvME5q8CBcoQi6AngerDu3FGO9fkUlwPmLVY_RTzj2hJIS4NasXWKy1td7p';
+function rc4(bin, key) {
+  const S = []; let i, j = 0, out = '';
+  for (i = 0; i < 256; i++) S[i] = i;
+  for (i = 0; i < 256; i++) { j = (j + S[i] + key.charCodeAt(i % key.length)) % 256; const t = S[i]; S[i] = S[j]; S[j] = t; }
+  i = 0; j = 0;
+  for (let m = 0; m < bin.length; m++) {
+    i = (i + 1) % 256; j = (j + S[i]) % 256; const t = S[i]; S[i] = S[j]; S[j] = t;
+    out += String.fromCharCode(S[(S[i] + S[j]) % 256] ^ bin.charCodeAt(m));
+  }
+  return out;
+}
+function videaId(url) {
+  let m = /[?&]v=([A-Za-z0-9]+)/.exec(url) || /\/player\/v\/([A-Za-z0-9]+)/.exec(url) || /\/(?:player|embed)\/([A-Za-z0-9]{6,})/.exec(url) || /-([A-Za-z0-9]{8,})(?:[?#].*)?$/.exec(url);
+  return m ? m[1] : null;
+}
+function xmlAttr(a, n) { const m = new RegExp(n + '="([^"]*)"').exec(a); return m ? m[1] : ''; }
+async function extractVidea(url) {
+  const id = videaId(url);
+  if (!id) throw new Error('videa: no id in ' + url.slice(0, 50));
+  const H = { 'User-Agent': UA, 'Accept-Language': AL, 'Referer': 'https://videa.hu/' };
+  const pr = await fetch('https://videa.hu/player?v=' + id, { headers: H });
+  if (!pr.ok) throw new Error('videa player HTTP ' + pr.status);
+  const page = await pr.text();
+  const nm = /_xt\s*=\s*"([^"]+)"/.exec(page);
+  if (!nm) throw new Error('videa: no nonce');
+  const nonce = nm[1], l = nonce.slice(0, 32), sx = nonce.slice(32); let result = '';
+  for (let i = 0; i < 32; i++) {
+    let k = i - (VIDEA_SECRET.indexOf(l.charAt(i)) - 31);
+    k = ((k % sx.length) + sx.length) % sx.length;
+    result += sx.charAt(k);
+  }
+  let seed = ''; const al = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  for (let i = 0; i < 8; i++) seed += al.charAt(Math.floor(Math.random() * al.length));
+  const xr = await fetch('https://videa.hu/player/xml?platform=desktop&v=' + id + '&_s=' + seed + '&_t=' + result.slice(0, 16), { headers: H });
+  if (!xr.ok) throw new Error('videa xml HTTP ' + xr.status);
+  let body = await xr.text();
+  if (body.indexOf('<?xml') !== 0) {
+    const xs = xr.headers && xr.headers.get && xr.headers.get('x-videa-xs');
+    if (!xs) throw new Error('videa: no x-videa-xs');
+    body = rc4(b64(body.trim()), result.slice(16) + seed + xs);
+  }
+  const er = /<error[^>]*>([^<]*)</.exec(body); if (er && !/<video_source/.test(body)) throw new Error('videa: ' + er[1].slice(0, 40));
+  const out = [], re = /<video_source\b([^>]*)>([^<]*)<\/video_source>/g; let m;
+  while ((m = re.exec(body))) {
+    let u = m[2].replace(/<!\[CDATA\[|\]\]>/g, '').replace(/&amp;/g, '&').trim(); if (!u) continue;
+    if (u.indexOf('//') === 0) u = 'https:' + u;
+    const name = xmlAttr(m[1], 'name'), exp = xmlAttr(m[1], 'exp');
+    const hm = new RegExp('<hash_value_' + name + '>([^<]*)<').exec(body);
+    if (hm && exp) u += (u.indexOf('?') >= 0 ? '&' : '?') + 'md5=' + hm[1].trim() + '&expires=' + exp;
+    out.push({ url: u, height: parseInt(xmlAttr(m[1], 'height'), 10) || 0, headers: { 'User-Agent': UA, 'Referer': 'https://videa.hu/' } });
+  }
+  out.sort(function (a, b) { return b.height - a.height; });
+  return out;
+}
+
+/* ---------- generic: look for a direct mp4 / m3u8 in the embed page (yonaplay, soraplay, hgcloud, rf ...) ---------- */
+async function extractGeneric(url) {
+  const origin = (/^(https?:\/\/[^\/]+)/.exec(url) || [])[1] || SITE;
+  const res = await fetch(url, { headers: hostHeaders(SITE + '/') });
+  if (!res.ok) throw new Error('generic HTTP ' + res.status + ' ' + origin.replace(/^https?:\/\//, ''));
+  const html = await res.text();
+  const texts = [html];
+  const pk = /eval\(function\(p,a,c,k,e,[\s\S]*?\.split\('\|'\)[^\n]*/.exec(html);
+  if (pk) { const u = unpack(pk[0]); if (u) texts.push(u); }
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i].replace(/\\\//g, '/');
+    const m = /https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*/i.exec(t) || /https?:\/\/[^\s"'<>\\]+\.mp4[^\s"'<>\\]*/i.exec(t);
+    if (m) return { url: m[0].replace(/&amp;/g, '&'), headers: { 'User-Agent': UA, 'Referer': origin + '/' } };
+  }
+  throw new Error('generic: no link in ' + origin.replace(/^https?:\/\//, ''));
+}
+const EXTRACTORS = { videa: extractVidea, mp4upload: extractMp4Upload, mediafire: extractMediafire };
+const RANK = { videa: 0, mp4upload: 1, mediafire: 2 };
 
 /* ---------- main ---------- */
 async function locate(info, type, season, episode) {
@@ -292,31 +379,39 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     // quality-first: 4K, FHD, HD, SD; players before downloads inside each quality
     const jobs = [], seenKinds = [];
     ['4K', 'FHD', 'HD', 'SD'].forEach(function (q) {
+      const part = [];
       ['players', 'downloads'].forEach(function (grp) {
         ((data[grp] || {})[q] || []).forEach(function (e) {
           seenKinds.push(q + ':' + e.label);
-          if (EXTRACTORS[e.label]) jobs.push({ grp: grp, q: q, e: e });
+          part.push({ grp: grp, q: q, e: e, rank: RANK[e.label] != null ? RANK[e.label] : 9 });
         });
       });
+      part.sort(function (x, y) { return x.rank - y.rank; });   // stable enough: videa, mp4upload, mediafire, then the rest
+      part.forEach(function (j) { jobs.push(j); });
     });
-    const out = [], seenUrl = {}, done = {}; let used = 0;
+    const out = [], seenUrl = {}, done = {}; let used = 0, generic = 0;
     for (let i = 0; i < jobs.length && used < MAX_UNLOCKS; i++) {
-      const j = jobs[i];
+      const j = jobs[i], known = !!EXTRACTORS[j.e.label];
+      if (!known && generic >= MAX_GENERIC) continue;
       const dk = [j.e.label, j.e.version, j.e.lang, j.q].join('|');
       if (done[dk]) continue;
-      done[dk] = 1; used++;
+      done[dk] = 1; used++; if (!known) generic++;
       try {
         const g = await unlock(sess, j.e.token, j.grp === 'downloads');
-        const st = await EXTRACTORS[j.e.label](g.url);
-        if (!st) { fail(j.q + ' ' + j.e.label + ': no link'); continue; }
-        if (seenUrl[st.url]) continue; seenUrl[st.url] = 1;
+        let res = await (EXTRACTORS[j.e.label] || extractGeneric)(g.url);
+        if (!res) { fail(j.q + ' ' + j.e.label + ': no link'); continue; }
+        if (!Array.isArray(res)) res = [res];
         const ver = j.e.version === 'dub' ? 'Dub' : 'Sub', lang = LANG[j.e.lang] || String(j.e.lang || '').toUpperCase();
-        const label = 'WitAnime \u2022 ' + j.e.label + ' \u2022 ' + ver + ' ' + lang;
-        out.push({ name: label, title: label, url: st.url, quality: QUALITY[j.q] || j.q, headers: st.headers, subtitles: [] });
+        res.forEach(function (st) {
+          if (!st || !st.url || seenUrl[st.url]) return; seenUrl[st.url] = 1;
+          const label = 'WitAnime \u2022 ' + j.e.label + ' \u2022 ' + ver + ' ' + lang;
+          const q = st.height ? st.height + 'p' : (QUALITY[j.q] || j.q);   // real height when the host tells us
+          out.push({ name: label, title: label, url: st.url, quality: q, headers: st.headers, subtitles: [] });
+        });
       } catch (e) { fail(j.q + ' ' + j.e.label + ': ' + e.message); }
     }
     if (!out.length && SHOW_ERRORS) {
-      return errEntry(jobs.length ? '' : 'no supported host: ' + seenKinds.join(','));
+      return errEntry(jobs.length ? seenKinds.join(',') : 'no hosts');
     }
     return out;
   } catch (e) { fail(e.message); return SHOW_ERRORS ? errEntry('') : []; }
