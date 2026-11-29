@@ -11,6 +11,7 @@ const VER = '0.3.0';
 const DEBUG = false;
 const SHOW_ERRORS = true;   // when nothing is found, return one fake entry whose name explains why (set false when done)
 const MAX_UNLOCKS = 6;      // site limit is ~20 requests/minute (each unlock = 2 requests)
+const FAST_VIDEA = true;    // videa first; if it returns streams, skip every other host (fastest)
 const MAX_GENERIC = 2;      // unlock budget for hosts without a dedicated extractor
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -389,11 +390,18 @@ async function getStreams(tmdbId, mediaType, season, episode) {
       part.sort(function (x, y) { return x.rank - y.rank; });   // stable enough: videa, mp4upload, mediafire, then the rest
       part.forEach(function (j) { jobs.push(j); });
     });
+    if (FAST_VIDEA) {   // all videa jobs first, other hosts keep their order as fallback
+      const vj = jobs.filter(function (j) { return j.e.label === 'videa'; });
+      const oj = jobs.filter(function (j) { return j.e.label !== 'videa'; });
+      jobs.length = 0; vj.concat(oj).forEach(function (j) { jobs.push(j); });
+    }
     const out = [], seenUrl = {}, done = {}; let used = 0, generic = 0;
     for (let i = 0; i < jobs.length && used < MAX_UNLOCKS; i++) {
       const j = jobs[i], known = !!EXTRACTORS[j.e.label];
+      if (FAST_VIDEA && out.length && j.e.label !== 'videa') break;
       if (!known && generic >= MAX_GENERIC) continue;
-      const dk = [j.e.label, j.e.version, j.e.lang, j.q].join('|');
+      // videa returns every quality from one unlock, so one token per version/lang is enough
+      const dk = j.e.label === 'videa' ? ['videa', j.e.version, j.e.lang].join('|') : [j.e.label, j.e.version, j.e.lang, j.q].join('|');
       if (done[dk]) continue;
       done[dk] = 1; used++; if (!known) generic++;
       try {
