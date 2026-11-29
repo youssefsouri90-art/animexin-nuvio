@@ -1,15 +1,16 @@
 /**
- * WitAnime (witanime.site) - Nuvio provider
- * Flow (from the site's own JS + the CloudStream plugin):
- *   search -> /watch/<slug>/<ep> (csrf+cookies) -> POST .../sources -> POST /watch/stream-source/<token>
+ * WitAnime (witanime.site) - Nuvio provider  v0.2.0
+ * Flow: search -> /watch/<slug>/<ep> (csrf+cookies) -> POST .../sources -> POST /watch/stream-source/<token>
  *   -> GET /watch/stream-gate/<token> (302 to the host) -> host extractor (mp4upload, mediafire)
- * The site needs browser Client Hints + Sec-Fetch headers, otherwise it answers 404.
+ * v0.2.0: compact title match (Mushishi vs Mushi-Shi), quality-first unlock order,
+ *         retry on 429, SHOW_ERRORS entry so you can see the reason inside Nuvio.
  */
 const SITE = 'https://witanime.site';
 const TMDB_KEY = '4d15cca3b68f75e9a08080dbe6a0568b';
-const VER = '0.1.0';
+const VER = '0.2.0';
 const DEBUG = false;
-const MAX_UNLOCKS = 6;   // site limit is ~20 requests/minute
+const SHOW_ERRORS = true;   // when nothing is found, return one fake entry whose name explains why (set false when done)
+const MAX_UNLOCKS = 8;      // site limit is ~20 requests/minute
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const CH = {
@@ -22,10 +23,12 @@ const QUALITY = { '4K': '2160p', FHD: '1080p', HD: '720p', SD: '480p' };
 const LANG = { jp: 'JP', kr: 'KR', en: 'EN', es: 'ES', cn: 'CN', ar: 'AR' };
 
 let LAST_ERR = '';
+let ERRS = [];
 function log() { if (DEBUG) console.log.apply(console, ['[WitAnime]'].concat([].slice.call(arguments))); }
-function fail(m) { LAST_ERR = String(m).slice(0, 120); log('fail', m); }
+function fail(m) { m = String(m).slice(0, 80); LAST_ERR = m; ERRS.push(m); log('fail', m); }
+function sleep(ms) { return new Promise(function (r) { if (typeof setTimeout === 'function') setTimeout(r, ms); else r(); }); }
 
-/* ---------- cookies (Nuvio may or may not keep a cookie jar; keep our own too) ---------- */
+/* ---------- cookies ---------- */
 let JAR = {};
 function absorb(res) {
   try {
@@ -43,13 +46,19 @@ async function req(url, opts) {
   opts = opts || {};
   const h = Object.assign({}, opts.headers || {});
   const c = cookieHeader();
-  if (c && String(url).indexOf(SITE) === 0) h['Cookie'] = c;
-  const res = await fetch(url, Object.assign({}, opts, { headers: h }));
-  if (String(url).indexOf(SITE) === 0) absorb(res);
+  const own = String(url).indexOf(SITE) === 0;
+  if (c && own) h['Cookie'] = c;
+  let res = await fetch(url, Object.assign({}, opts, { headers: h }));
+  if (own) absorb(res);
+  if (own && res.status === 429) {            // rate limited: wait once and retry
+    await sleep(4000);
+    res = await fetch(url, Object.assign({}, opts, { headers: h }));
+    absorb(res);
+  }
   return res;
 }
 
-/* ---------- headers exactly as the original plugin / a Chrome 131 tab ---------- */
+/* ---------- headers ---------- */
 function docHeaders(ref) {
   return Object.assign({
     'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
@@ -68,10 +77,11 @@ function hostHeaders(ref) {
   return { 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': AL, 'Referer': ref };
 }
 
-/* ---------- small helpers ---------- */
+/* ---------- helpers ---------- */
 function norm(s) {
   return String(s || '').toLowerCase().replace(/['\u2019]/g, '').replace(/&amp;/g, 'and').replace(/[^a-z0-9]+/g, ' ').trim();
 }
+function compact(s) { return norm(s).replace(/ /g, ''); }
 function uniq(a) { const s = {}; return a.filter(function (x) { x = String(x || '').trim(); if (!x || s[norm(x) || x]) return false; s[norm(x) || x] = 1; return true; }); }
 function seasonMark(t) {
   t = ' ' + norm(t) + ' ';
@@ -144,12 +154,14 @@ function parseSearch(html) {
   return out;
 }
 function score(c, titles, year, type) {
-  const nc = norm(c.title); let best = 0;
+  const nc = norm(c.title), cc = compact(c.title) || compact(c.slug); let best = 0;
   titles.forEach(function (t, i) {
-    const nt = norm(t); if (!nt) return; const w = i === 0 ? 1.05 : 1;
-    if (nc === nt) best = Math.max(best, 1 * w);
+    const nt = norm(t), ct = compact(t); if (!nt) return; const w = i === 0 ? 1.05 : 1;
+    if (nc === nt || (ct.length > 3 && cc === ct)) best = Math.max(best, 1 * w);          // "mushishi" == "mushi shi"
     else if (nc.indexOf(nt) === 0 || nt.indexOf(nc) === 0) best = Math.max(best, 0.85 * w);
+    else if (ct.length > 3 && cc.length > 3 && (cc.indexOf(ct) === 0 || ct.indexOf(cc) === 0)) best = Math.max(best, 0.85 * w);
     else if (nc.indexOf(nt) >= 0 || nt.indexOf(nc) >= 0) best = Math.max(best, 0.7 * w);
+    else if (ct.length > 3 && cc.length > 3 && (cc.indexOf(ct) >= 0 || ct.indexOf(cc) >= 0)) best = Math.max(best, 0.7 * w);
     else {
       const toks = nt.split(' ').filter(function (x) { return x.length > 2; });
       if (toks.length) { let m = 0; toks.forEach(function (x) { if ((' ' + nc + ' ').indexOf(' ' + x + ' ') >= 0) m++; }); best = Math.max(best, (m / toks.length) * 0.75 * w); }
@@ -200,7 +212,7 @@ async function unlock(s, token, download) {
     if (mr) loc = mr[1].replace(/&amp;/g, '&');
   }
   if (!loc && res.url && res.url !== gate) loc = res.url;
-  if (!loc) throw new Error('gate gave no redirect (' + res.status + ')');
+  if (!loc) throw new Error('gate no redirect (' + res.status + ')');
   return { url: loc, body: body };
 }
 
@@ -235,12 +247,15 @@ async function locate(info, type, season, episode) {
   const t0 = info.titles[0] || '', queries = [];
   if (type === 'tv' && season > 1) { queries.push(t0 + ' season ' + season); }
   queries.push(t0); if (info.titles[1]) queries.push(info.titles[1]);
+  // last resort: first word of the title ("Mushi" for "Mushi-Shi"), fuzzy score decides
+  const fw = norm(t0).split(' ')[0]; if (fw && fw.length >= 4 && fw !== norm(t0)) queries.push(fw);
   const tried = {};
-  for (let qi = 0; qi < queries.length && qi < 3; qi++) {
+  for (let qi = 0; qi < queries.length && qi < 4; qi++) {
     let cards; try { cards = await searchSite(queries[qi]); } catch (e) { fail(e.message); continue; }
     let best = null, bs = 0.45;
     cards.forEach(function (c) { const s = score(c, info.titles, info.year, type); if (s > bs) { best = c; bs = s; } });
-    if (!best || tried[best.kind + best.slug]) continue; tried[best.kind + best.slug] = 1;
+    if (!best) { fail('no card for "' + queries[qi] + '" (' + cards.length + ')'); continue; }
+    if (tried[best.kind + best.slug]) continue; tried[best.kind + best.slug] = 1;
     log('match', best.title, best.kind, best.slug, bs.toFixed(2));
     let ep = episode;
     if (type === 'tv') {
@@ -254,47 +269,57 @@ async function locate(info, type, season, episode) {
       const s = await openSession(type === 'movie' && best.kind === 'movie' ? 'movie' : 'anime', best.slug, attempts[i]);
       if (s) return s;
     }
+    fail('matched "' + best.slug + '" but ep ' + attempts.join('/') + ' 404');
   }
   return null;
 }
 
+function errEntry(extra) {
+  const msg = 'WitAnime \u2716 ' + (extra ? extra + ' | ' : '') + ERRS.slice(-3).join(' ; ');
+  return [{ name: msg, title: msg, url: 'https://witanime.site/', quality: 'Unknown', headers: {}, subtitles: [] }];
+}
+
 async function getStreams(tmdbId, mediaType, season, episode) {
-  LAST_ERR = ''; JAR = {};
+  LAST_ERR = ''; ERRS = []; JAR = {};
   const type = mediaType === 'movie' ? 'movie' : 'tv';
   const sNum = parseInt(season, 10) || 1, eNum = parseInt(episode, 10) || 1;
   try {
     const info = await tmdbInfo(tmdbId, type);
     const sess = await locate(info, type, sNum, eNum);
-    if (!sess) { fail('no match on site'); return []; }
+    if (!sess) { fail('no match on site'); return SHOW_ERRORS ? errEntry(info.titles[0]) : []; }
     const data = await getSources(sess);
 
-    const jobs = [];
-    ['players', 'downloads'].forEach(function (grp) {
-      const g = data[grp] || {};
-      ['4K', 'FHD', 'HD', 'SD'].forEach(function (q) {
-        (g[q] || []).forEach(function (e) {
+    // quality-first: 4K, FHD, HD, SD; players before downloads inside each quality
+    const jobs = [], seenKinds = [];
+    ['4K', 'FHD', 'HD', 'SD'].forEach(function (q) {
+      ['players', 'downloads'].forEach(function (grp) {
+        ((data[grp] || {})[q] || []).forEach(function (e) {
+          seenKinds.push(q + ':' + e.label);
           if (EXTRACTORS[e.label]) jobs.push({ grp: grp, q: q, e: e });
         });
       });
     });
-    // players first, then downloads; dub/sub both kept
     const out = [], seenUrl = {}, done = {}; let used = 0;
     for (let i = 0; i < jobs.length && used < MAX_UNLOCKS; i++) {
       const j = jobs[i];
       const dk = [j.e.label, j.e.version, j.e.lang, j.q].join('|');
-      if (done[dk]) continue;          // same host/version/quality already resolved from the player list
+      if (done[dk]) continue;
       done[dk] = 1; used++;
       try {
         const g = await unlock(sess, j.e.token, j.grp === 'downloads');
         const st = await EXTRACTORS[j.e.label](g.url);
-        if (!st || seenUrl[st.url]) continue; seenUrl[st.url] = 1;
+        if (!st) { fail(j.q + ' ' + j.e.label + ': no link'); continue; }
+        if (seenUrl[st.url]) continue; seenUrl[st.url] = 1;
         const ver = j.e.version === 'dub' ? 'Dub' : 'Sub', lang = LANG[j.e.lang] || String(j.e.lang || '').toUpperCase();
         const label = 'WitAnime \u2022 ' + j.e.label + ' \u2022 ' + ver + ' ' + lang;
         out.push({ name: label, title: label, url: st.url, quality: QUALITY[j.q] || j.q, headers: st.headers, subtitles: [] });
-      } catch (e) { fail(j.e.label + ': ' + e.message); }
+      } catch (e) { fail(j.q + ' ' + j.e.label + ': ' + e.message); }
+    }
+    if (!out.length && SHOW_ERRORS) {
+      return errEntry(jobs.length ? '' : 'no supported host: ' + seenKinds.join(','));
     }
     return out;
-  } catch (e) { fail(e.message); return []; }
+  } catch (e) { fail(e.message); return SHOW_ERRORS ? errEntry('') : []; }
 }
 
 if (typeof module !== 'undefined' && module.exports) { module.exports = { getStreams: getStreams }; }
