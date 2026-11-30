@@ -1,7 +1,7 @@
 {
   "name": "Animexin Nuvio",
-  "version": "2.7.1",
-  "description": "Donghua & anime streams (animexin.dev, donghuaworld.com, anichi.cz, ani.pm, anime3rb.com, animewitcher.com, koianime.lol, anichan.to, witanime.site) and movies & TV (cinema.army, mapple)",
+  "version": "2.8.0",
+  "description": "Donghua & anime streams (animexin.dev, donghuaworld.com, anichi.cz, ani.pm, anime3rb.com, animewitcher.com, koianime.lol, anichan.to, witanime.site, kawaiianime.cc) and movies & TV (cinema.army, mapple)",
   "scrapers": [
     {
       "id": "animexin",
@@ -195,6 +195,26 @@
       "enabled": true,
       "formats": [
         "hls",
+        "mp4"
+      ],
+      "contentLanguage": [
+        "ja",
+        "ar"
+      ]
+    },
+    {
+      "id": "kawaiianime",
+      "name": "KawaiiAnime",
+      "description": "Anime MP4 1080p from kawaiianime.cc (AniList ids) with Arabic & English subtitles",
+      "version": "0.1.0",
+      "author": "you",
+      "supportedTypes": [
+        "movie",
+        "tv"
+      ],
+      "filename": "providers/kawaiianime.js",
+      "enabled": true,
+      "formats": [
         "mp4"
       ],
       "contentLanguage": [
