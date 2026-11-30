@@ -4,10 +4,13 @@
  *       -> GET /api/v1/anime/<internalId>/episodes/<ep>/play
  *       -> Filter: Subbed tracks only + Arabic subtitles only
  */
-const SITE = 'https://miruro.to';
+const SITE = 'https://' + 'www.' + 'miruro' + '.to';
+const TMDB_API = 'https://' + 'api.' + 'themoviedb' + '.org/3';
+const ANILIST_API = 'https://' + 'graphql.' + 'anilist' + '.co';
+const PROXY_A = 'https://' + 's1.' + 'keeply' + '.top/';
+const PROXY_B = 'https://' + 's2.' + 'keeply' + '.top/';
+
 const TMDB_KEY = '4d15cca3b68f75e9a08080dbe6a0568b';
-const PROXY_A = 'https://keeply.top';
-const PROXY_B = 'https://keeply.top';
 const PROXY_OBF_KEY = 'a54d389c18527d9fd3e7f0643e27edbe';
 const CATALOG_KEY = 'miruro/catalog';
 
@@ -104,7 +107,7 @@ async function resolveMetadata(rawId, type) {
   const imdb = /tt\d{5,}/.exec(id);
 
   if (imdb) {
-    const f = await (await fetch(`https://themoviedb.org{imdb[0]}?api_key=${TMDB_KEY}&external_source=imdb_id`)).json();
+    const f = await (await fetch(`${TMDB_API}/find/${imdb[0]}?api_key=${TMDB_KEY}&external_source=imdb_id`)).json();
     const list = (kind === 'movie' ? f.movie_results : f.tv_results) || [];
     if (!list.length) throw new Error('IMDb ID not on TMDB');
     id = String(list[0].id);
@@ -114,7 +117,7 @@ async function resolveMetadata(rawId, type) {
     id = m[1];
   }
 
-  const r = await fetch(`https://themoviedb.org{kind}/${id}?api_key=${TMDB_KEY}&language=en-US`);
+  const r = await fetch(`${TMDB_API}/${kind}/${id}?api_key=${TMDB_KEY}&language=en-US`);
   if (!r.ok) throw new Error('TMDB HTTP ' + r.status);
   const j = await r.json();
 
@@ -136,7 +139,7 @@ async function findAniListId(meta, season) {
       }
     }
   `;
-  const res = await fetch('https://anilist.co', {
+  const res = await fetch(ANILIST_API, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
     body: JSON.stringify({ query: gql, variables: { search: queryTitle } })
@@ -206,14 +209,12 @@ async function fetchMiruroPlayback(internalId, episode) {
 
   for (const trackObj of tracks) {
     const trackType = String(trackObj.track || '').toLowerCase();
-    // 1. استبعاد الدبلجة نهائياً والإبقاء على مسارات الترجمة فقط
     if (trackType === 'dub') continue;
 
     const providers = trackObj.providers || [];
     for (const prov of providers) {
       const provName = prov.provider || 'Miruro';
 
-      // 2. استخراج ملفات الترجمة العربية فقط
       const arSubs = (prov.subtitles || [])
         .filter(isArabicSub)
         .map((sub, idx) => ({
@@ -221,7 +222,6 @@ async function fetchMiruroPlayback(internalId, episode) {
           lang: idx === 0 ? 'العربية' : `العربية (${idx + 1})`
         }));
 
-      // 3. تخطي المزوّد إذا لم تتوفر لديه ترجمة عربية
       if (REQUIRE_ARABIC && arSubs.length === 0) continue;
 
       for (const srv of (prov.servers || [])) {
@@ -232,7 +232,6 @@ async function fetchMiruroPlayback(internalId, episode) {
           if (!st.url) continue;
           const qual = st.quality || (st.resolution ? `${st.resolution}p` : 'Auto');
 
-          // الرابط المباشر
           streams.push({
             name: `Miruro AR - ${provName}`,
             title: `${srvName} [${qual}] • ترجمة عربية`,
@@ -242,7 +241,6 @@ async function fetchMiruroPlayback(internalId, episode) {
             subtitles: arSubs
           });
 
-          // رابط البروكسي المشفر كخيار احتياطي
           if (INCLUDE_PROXY) {
             streams.push({
               name: `Miruro AR Proxy - ${provName}`,
@@ -276,3 +274,8 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
     if (!streams.length && SHOW_ERRORS) {
       return [{
+        name: 'Miruro AR [لا توجد ترجمة عربية]',
+        title: LAST_ERR || 'No Arabic-subbed streams found for this episode',
+        url: `${SITE}/`
+      }];
+    }
