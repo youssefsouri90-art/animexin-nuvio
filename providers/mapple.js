@@ -197,7 +197,7 @@ function solvePow(challenge, difficulty, maxIter) {
 // ================= Mapple provider (streams + Arabic subtitles) =================
 const BASE = "https://mapple.fun";
 const TMDB_API_KEY = "4d15cca3b68f75e9a08080dbe6a0568b";
-const SUBTITLE_ACTION_ID = "40fb35cecac742a121a2ee3c2bb9f6ea6b483b7e86";
+const SUBTITLE_ACTION_ID = "403d56abce0a1a4193d6b3691f347a8c206b3e9a66";
 
 const UA = {
   "User-Agent":
@@ -294,30 +294,33 @@ function parseFlightSubtitles(rawText) {
 }
 
 async function fetchSubtitles(sess, pagePath, id, type, scope, mtoken) {
-  if (!sess) return [];
   try {
+    var parts = String(scope || "").split("-");
+    var subArg =
+      type === "tv"
+        ? {
+            mediaId: id,
+            mediaType: "tv",
+            season: Number(parts[0]) || 1,
+            episode: Number(parts[1]) || 1,
+          }
+        : {
+            mediaId: id,
+            mediaType: "movie",
+          };
+
     var headers = Object.assign({}, BROWSER, {
       Accept: "text/x-component",
       "Content-Type": "text/plain;charset=UTF-8",
       "Next-Action": SUBTITLE_ACTION_ID,
       Referer: BASE + pagePath,
     });
-    if (sess.cookie) headers.Cookie = sess.cookie;
-
-    var payload = [
-      {
-        mediaId: id,
-        mediaType: type,
-        tv_slug: scope || "",
-        requestToken: sess.requestToken,
-        token: mtoken || "",
-      },
-    ];
+    if (sess && sess.cookie) headers.Cookie = sess.cookie;
 
     var r = await fetch(BASE + pagePath, {
       method: "POST",
       headers: headers,
-      body: JSON.stringify(payload),
+      body: JSON.stringify([subArg]),
     });
     var txt = await r.text();
     var subs = parseFlightSubtitles(txt);
@@ -605,7 +608,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     let mtoken = await getMediaToken(sess, id, type, scope);
     if (!mtoken) return fail("no media token");
 
-    // جلب الترجمة العربية بالتوازي مع بدء فحص السيرفرات
     const subsPromise = withTimeout(fetchSubtitles(sess, pagePath, id, type, scope, mtoken), 6000);
 
     const found = [];
