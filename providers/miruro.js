@@ -1,5 +1,5 @@
 /**
- * Miruro (miruro.to) - Nuvio Provider v1.3.1
+ * Miruro (miruro.to) - Nuvio Provider v1.3.2
  */
 const SITE = 'https://' + 'www.' + 'miruro' + '.to';
 const TMDB_API = 'https://' + 'api.' + 'themoviedb' + '.org/3';
@@ -91,8 +91,7 @@ function norm(s) {
 
 async function resolveMetadata(rawId, type) {
   let id = String(rawId || '').trim();
-  const kind = type === 'movie' ? 'movie' : 'tv';
-  const imdb = /tt\d{5,}/.exec(id);
+  const kind = type === 'movie' ? 'movie' : 'tv', imdb = /tt\d{5,}/.exec(id);
   if (imdb) {
     const f = await (await fetch(`${TMDB_API}/find/${imdb[0]}?api_key=${TMDB_KEY}&external_source=imdb_id`)).json();
     const list = (kind === 'movie' ? f.movie_results : f.tv_results) || [];
@@ -109,22 +108,31 @@ async function resolveMetadata(rawId, type) {
   return { title: j.name || j.title || j.original_name || j.original_title };
 }
 
-async function findAniListId(meta, season) {
-  const q = season > 1 ? `${meta.title} Season ${season}` : meta.title;
+async function queryAniList(searchTerm) {
   const res = await fetch(ANILIST_API, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
     body: JSON.stringify({
       query: 'query($s:String){Page(page:1,perPage:8){media(search:$s,type:ANIME){id title{romaji english}}}}',
-      variables: { s: q }
+      variables: { s: searchTerm }
     })
   });
   if (!res.ok) throw new Error('AniList HTTP ' + res.status);
-  const list = (await res.json())?.data?.Page?.media || [];
-  if (!list.length) throw new Error('No AniList match for: ' + q);
-  const tNorm = norm(q);
-  const best = list.find(it => [it.title?.english, it.title?.romaji].map(norm).includes(tNorm)) || list[0];
-  return best.id;
+  return (await res.json())?.data?.Page?.media || [];
+}
+
+async function findAniListId(meta, season) {
+  const candidates = season > 1 ? [`${meta.title} Season ${season}`, meta.title] : [meta.title];
+  for (const q of candidates) {
+    if (!q) continue;
+    const list = await queryAniList(q);
+    if (list.length) {
+      const tNorm = norm(q);
+      const best = list.find(it => [it.title?.english, it.title?.romaji].map(norm).includes(tNorm)) || list[0];
+      if (best && best.id) return best.id;
+    }
+  }
+  throw new Error('No AniList match for: ' + meta.title);
 }
 
 function isArabicSub(sub) {
@@ -196,11 +204,16 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     const anilistId = await findAniListId(meta, s);
     const internalId = await getMiruroInternalId(anilistId);
     const streams = await fetchMiruroPlayback(internalId, anilistId, ep);
-    if (!streams.length && SHOW_ERRORS) return [{ name: 'Miruro [Empty]', title: LAST_ERR || `No subbed streams (ep ${ep})`, url: `${SITE}/` }];
+    if (!streams.length && SHOW_ERRORS) {
+      const msg = LAST_ERR || `No subbed streams (ep ${ep})`;
+      return [{ name: `Miruro [Empty]: ${msg}`, title: msg, url: `${SITE}/` }];
+    }
     return streams;
   } catch (err) {
-    fail(err.message || err);
-    return SHOW_ERRORS ? [{ name: 'Miruro [Error]', title: LAST_ERR, url: `${SITE}/` }] : [];
+    fail(err && err.message ? err.message : String(err));
+    return SHOW_ERRORS
+      ? [{ name: `Miruro [Error]: ${LAST_ERR}`, title: LAST_ERR, url: `${SITE}/` }]
+      : [];
   }
 }
 
