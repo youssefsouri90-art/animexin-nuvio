@@ -1,5 +1,5 @@
 /**
- * Miruro (miruro.to) - Nuvio Provider v1.3.2
+ * Miruro (miruro.to) - Nuvio Provider v1.3.3
  */
 const SITE = 'https://' + 'www.' + 'miruro' + '.to';
 const TMDB_API = 'https://' + 'api.' + 'themoviedb' + '.org/3';
@@ -72,13 +72,164 @@ function obfuscateProxyUrl(targetUrl, id, ep) {
   return ((h >>> 0) % 2 === 0 ? PROXY_A : PROXY_B) + base64UrlEncode(enc);
 }
 
+/* ---------- Pure JS Deflate/Gzip Inflater (No Blob / DecompressionStream needed) ---------- */
+function inflateRawDeflate(data, pos) {
+  const out = [];
+  let bitBuf = 0, bitCnt = 0;
+  function readBits(n) {
+    while (bitCnt < n) {
+      if (pos >= data.length) throw new Error('Unexpected EOF in deflate');
+      bitBuf |= data[pos++] << bitCnt;
+      bitCnt += 8;
+    }
+    const val = bitBuf & ((1 << n) - 1);
+    bitBuf >>>= n;
+    bitCnt -= n;
+    return val;
+  }
+  function alignByte() { bitBuf = 0; bitCnt = 0; }
+
+  const CLEN_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+  const LEN_EXT = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+  const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+  const DIST_EXT = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+  function buildTree(lengths) {
+    let maxLen = 0;
+    for (let i = 0; i < lengths.length; i++) if (lengths[i] > maxLen) maxLen = lengths[i];
+    const counts = new Int32Array(maxLen + 1);
+    for (let i = 0; i < lengths.length; i++) if (lengths[i] > 0) counts[lengths[i]]++;
+    const offsets = new Int32Array(maxLen + 1);
+    let code = 0;
+    for (let bits = 1; bits <= maxLen; bits++) {
+      code = (code + counts[bits - 1]) << 1;
+      offsets[bits] = code;
+    }
+    const table = new Int32Array(1 << maxLen).fill(-1);
+    for (let sym = 0; sym < lengths.length; sym++) {
+      const len = lengths[sym];
+      if (len === 0) continue;
+      let c = offsets[len]++;
+      let rev = 0;
+      for (let b = 0; b < len; b++) rev = (rev << 1) | ((c >>> b) & 1);
+      const fill = 1 << (maxLen - len);
+      for (let pad = 0; pad < fill; pad++) {
+        table[(pad << len) | rev] = (len << 16) | sym;
+      }
+    }
+    return { table, maxLen };
+  }
+
+  function decodeSym(tree) {
+    while (bitCnt < tree.maxLen && pos < data.length) {
+      bitBuf |= data[pos++] << bitCnt;
+      bitCnt += 8;
+    }
+    const mask = (1 << tree.maxLen) - 1;
+    const entry = tree.table[bitBuf & mask];
+    if (entry < 0) throw new Error('Invalid Huffman symbol');
+    const len = entry >>> 16;
+    const sym = entry & 0xffff;
+    bitBuf >>>= len;
+    bitCnt -= len;
+    return sym;
+  }
+
+  let bfinal = 0;
+  while (!bfinal) {
+    bfinal = readBits(1);
+    const btype = readBits(2);
+    if (btype === 0) {
+      alignByte();
+      if (pos + 4 > data.length) throw new Error('Invalid stored block');
+      const len = data[pos] | (data[pos + 1] << 8);
+      pos += 4;
+      for (let i = 0; i < len; i++) out.push(data[pos++]);
+    } else if (btype === 1 || btype === 2) {
+      let litTree, distTree;
+      if (btype === 1) {
+        const litLens = new Array(288);
+        for (let i = 0; i <= 143; i++) litLens[i] = 8;
+        for (let i = 144; i <= 255; i++) litLens[i] = 9;
+        for (let i = 256; i <= 279; i++) litLens[i] = 7;
+        for (let i = 280; i <= 287; i++) litLens[i] = 8;
+        litTree = buildTree(litLens);
+        distTree = buildTree(new Array(32).fill(5));
+      } else {
+        const hlit = readBits(5) + 257;
+        const hdist = readBits(5) + 1;
+        const hclen = readBits(4) + 4;
+        const clLens = new Array(19).fill(0);
+        for (let i = 0; i < hclen; i++) clLens[CLEN_ORDER[i]] = readBits(3);
+        const clTree = buildTree(clLens);
+        const total = hlit + hdist;
+        const allLens = [];
+        while (allLens.length < total) {
+          const sym = decodeSym(clTree);
+          if (sym < 16) {
+            allLens.push(sym);
+          } else if (sym === 16) {
+            const rep = readBits(2) + 3;
+            const prev = allLens[allLens.length - 1] || 0;
+            for (let r = 0; r < rep; r++) allLens.push(prev);
+          } else if (sym === 17) {
+            const rep = readBits(3) + 3;
+            for (let r = 0; r < rep; r++) allLens.push(0);
+          } else if (sym === 18) {
+            const rep = readBits(7) + 11;
+            for (let r = 0; r < rep; r++) allLens.push(0);
+          }
+        }
+        litTree = buildTree(allLens.slice(0, hlit));
+        distTree = buildTree(allLens.slice(hlit));
+      }
+
+      while (true) {
+        const sym = decodeSym(litTree);
+        if (sym < 256) {
+          out.push(sym);
+        } else if (sym === 256) {
+          break;
+        } else {
+          const lIdx = sym - 257;
+          const length = LEN_BASE[lIdx] + readBits(LEN_EXT[lIdx]);
+          const dIdx = decodeSym(distTree);
+          const dist = DIST_BASE[dIdx] + readBits(DIST_EXT[dIdx]);
+          for (let k = 0; k < length; k++) out.push(out[out.length - dist]);
+        }
+      }
+    } else {
+      throw new Error('Reserved deflate block type');
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function gunzipBytes(buf) {
+  if (buf.length < 18 || buf[0] !== 0x1f || buf[1] !== 0x8b || buf[2] !== 8) {
+    throw new Error('Invalid gzip header');
+  }
+  const flg = buf[3];
+  let idx = 10;
+  if (flg & 4) {
+    const xlen = buf[idx] | (buf[idx + 1] << 8);
+    idx += 2 + xlen;
+  }
+  if (flg & 8) { while (idx < buf.length && buf[idx] !== 0) idx++; idx++; }
+  if (flg & 16) { while (idx < buf.length && buf[idx] !== 0) idx++; idx++; }
+  if (flg & 2) idx += 2;
+  const raw = inflateRawDeflate(buf, idx);
+  return new TextDecoder('utf-8').decode(raw);
+}
+
 async function decodeCatalogResponse(res) {
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   if (ct.includes('octet-stream')) {
-    const buf = new Uint8Array(await res.arrayBuffer()), key = new TextEncoder().encode(CATALOG_KEY);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    const key = new TextEncoder().encode(CATALOG_KEY);
     for (let i = 0; i < buf.length; i++) buf[i] ^= key[i % key.length];
-    const ds = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-    return JSON.parse(await new Response(ds).text());
+    return JSON.parse(gunzipBytes(buf));
   }
   const txt = await res.text();
   if (txt.trim().startsWith('<')) throw new Error('Received HTML instead of API JSON');
