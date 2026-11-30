@@ -1,297 +1,207 @@
 /**
- * Miruro - Nuvio Provider v0.1.0
- * Flow: Resolve TMDB/IMDb -> Map to AniList/Catalog ID -> Fetch Episode Play Data
- *       -> Decode catalog stream if octet-stream (XOR 'miruro/catalog' + gzip)
- *       -> Extract HLS/MP4 streams + subtitles + required headers
+ * Miruro (miruro.to) - Nuvio Provider v1.3.1
  */
-const SITE = 'https://www.miruro.to';
+const SITE = 'https://' + 'www.' + 'miruro' + '.to';
+const TMDB_API = 'https://' + 'api.' + 'themoviedb' + '.org/3';
+const ANILIST_API = 'https://' + 'graphql.' + 'anilist' + '.co';
+const PROXY_A = 'https://' + 's1.' + 'keeply' + '.top/';
+const PROXY_B = 'https://' + 's2.' + 'keeply' + '.top/';
 const TMDB_KEY = '4d15cca3b68f75e9a08080dbe6a0568b';
-const VER = '0.1.0';
-const DEBUG = false;
+const PROXY_OBF_KEY = 'a54d389c18527d9fd3e7f0643e27edbe';
+const CATALOG_KEY = 'miruro/catalog';
+const INCLUDE_PROXY = true;
 const SHOW_ERRORS = true;
 
-const UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const AL = 'ar,en-US;q=0.9,en;q=0.8';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const CH = {
+  'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+  'sec-ch-ua-mobile': '?0',
+  'sec-ch-ua-platform': '"Windows"'
+};
 
-let LAST_ERR = '';
-let ERRS = [];
+let LAST_ERR = '', JAR = {};
+function fail(m) { LAST_ERR = String(m || 'Unknown error').slice(0, 95); }
 
-function log() {
-  if (DEBUG) console.log.apply(console, ['[Miruro]'].concat([].slice.call(arguments)));
-}
-
-function fail(msg) {
-  const clean = String(msg || 'unknown error').slice(0, 90);
-  LAST_ERR = clean;
-  ERRS.push(clean);
-  log('fail:', clean);
-}
-
-function errEntry(extra) {
-  const msg = 'Miruro \u2716 ' + (extra ? extra + ' | ' : '') + ERRS.slice(-3).join(' ; ');
-  return [{
-    name: msg,
-    title: msg,
-    url: SITE + '/',
-    quality: 'Unknown',
-    headers: {},
-    subtitles: []
-  }];
-}
-
-function norm(s) {
-  return String(s || '')
-    .toLowerCase()
-    .replace(/['\u2019]/g, '')
-    .replace(/&amp;/g, 'and')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-}
-
-function compact(s) {
-  return norm(s).replace(/ /g, '');
-}
-
-function uniq(arr) {
-  const seen = {};
-  return (arr || []).filter(function (item) {
-    const val = String(item || '').trim();
-    const key = norm(val) || val;
-    if (!val || seen[key]) return false;
-    seen[key] = 1;
-    return true;
-  });
-}
-
-/* ---------- TMDB + AniList Resolution ---------- */
-async function resolveTmdb(rawId, mediaType) {
-  let id = String(rawId == null ? '' : rawId).trim();
-  const kind = mediaType === 'movie' ? 'movie' : 'tv';
-
-  const imdb = /tt\d{5,}/.exec(id);
-  if (imdb) {
-    const findRes = await fetch(
-      'https://api.themoviedb.org/3/find/' + imdb[0] + '?api_key=' + TMDB_KEY + '&external_source=imdb_id'
-    );
-    if (!findRes.ok) throw new Error('TMDB find HTTP ' + findRes.status);
-    const findJson = await findRes.json();
-    const list = (kind === 'movie' ? findJson.movie_results : findJson.tv_results) || [];
-    if (!list.length) throw new Error('IMDb ID not found on TMDB');
-    id = String(list[0].id);
-  } else {
-    const num = /(\d+)\s*$/.exec(id.replace(/^tmdb[:\-]?/i, ''));
-    if (!num) throw new Error('Invalid ID: ' + id);
-    id = num[1];
-  }
-
-  const res = await fetch(
-    'https://api.themoviedb.org/3/' + kind + '/' + id + '?api_key=' + TMDB_KEY + '&language=en-US&append_to_response=alternative_titles'
-  );
-  if (!res.ok) throw new Error('TMDB HTTP ' + res.status);
-  const j = await res.json();
-
-  const alt = (j.alternative_titles && (j.alternative_titles.results || j.alternative_titles.titles)) || [];
-  const titles = [j.name || j.title, j.original_name || j.original_title];
-  alt.forEach(function (a) {
-    if (a && a.title && /^(US|GB|JP)$/.test(a.iso_3166_1 || '')) {
-      titles.push(a.title);
-    }
-  });
-
-  return {
-    tmdbId: id,
-    titles: uniq(titles),
-    year: String(j.release_date || j.first_air_date || '').slice(0, 4),
-    seasons: (j.seasons || []).map(function (s) {
-      return { n: s.season_number, count: s.episode_count };
-    })
-  };
-}
-
-async function searchAniListByTitles(titles) {
-  const query = `
-    query ($search: String) {
-      Page(perPage: 8) {
-        media(search: $search, type: ANIME) {
-          id
-          seasonYear
-          title { romaji english native }
-        }
-      }
-    }
-  `;
-
-  for (let i = 0; i < titles.length; i++) {
-    const q = titles[i];
-    try {
-      const res = await fetch('https://graphql.anilist.co', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
-        },
-        body: JSON.stringify({ query: query, variables: { search: q } })
-      });
-      if (!res.ok) continue;
-      const json = await res.json();
-      const list = (json && json.data && json.data.Page && json.data.Page.media) || [];
-      for (let k = 0; k < list.length; k++) {
-        const item = list[k];
-        const candTitles = [item.title && item.title.english, item.title && item.title.romaji, item.title && item.title.native];
-        const matched = candTitles.some(function (ct) {
-          if (!ct) return false;
-          return norm(ct) === norm(q) || compact(ct) === compact(q);
-        });
-        if (matched && item.id) return String(item.id);
-      }
-      if (list[0] && list[0].id) return String(list[0].id);
-    } catch (e) {}
-  }
-  return null;
-}
-
-function absoluteEpisode(info, season, episode) {
-  let sum = 0;
-  (info.seasons || []).forEach(function (s) {
-    if (s.n > 0 && s.n < season) sum += s.count || 0;
-  });
-  return sum + episode;
-}
-
-/* ---------- Catalog Decoding Helper (miruro/catalog) ---------- */
-async function decodeCatalogBody(res) {
-  const ct = (res && res.headers && res.headers.get && res.headers.get('content-type')) || '';
-  if (ct.toLowerCase().indexOf('application/octet-stream') === 0 && typeof res.arrayBuffer === 'function') {
-    const key = new TextEncoder().encode('miruro/catalog');
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    const xored = new Uint8Array(bytes.length);
-    for (let i = 0; i < bytes.length; i++) {
-      xored[i] = bytes[i] ^ key[i % key.length];
-    }
-    if (typeof DecompressionStream === 'function' && typeof Response === 'function') {
-      const stream = new Blob([xored]).stream().pipeThrough(new DecompressionStream('gzip'));
-      const text = await new Response(stream).text();
-      return JSON.parse(text);
-    }
-  }
-  return await res.json();
-}
-
-/* ---------- Playback Extraction ---------- */
-function apiHeaders(ref) {
-  return {
-    'User-Agent': UA,
-    'Accept': 'application/json, application/octet-stream, */*',
-    'Accept-Language': AL,
-    'Referer': ref || (SITE + '/'),
-    'Origin': SITE
-  };
-}
-
-function normalizeSubtitles(rawSubs) {
-  if (!Array.isArray(rawSubs)) return [];
-  return rawSubs
-    .filter(function (s) { return s && s.file; })
-    .map(function (s) {
-      return {
-        url: s.file,
-        lang: s.label || s.language || 'Subtitle',
-        format: s.format || 'vtt'
-      };
+function absorbCookies(res) {
+  try {
+    const raw = res && res.headers && res.headers.get && res.headers.get('set-cookie');
+    if (!raw) return;
+    raw.split(/,(?=\s*[a-zA-Z0-9_-]+=)/).forEach(p => {
+      const kv = String(p.split(';')[0] || '').trim();
+      const eq = kv.indexOf('=');
+      if (eq > 0) JAR[kv.slice(0, eq).trim()] = kv.slice(eq + 1).trim();
     });
+  } catch (e) {}
 }
 
-function parsePlayPayload(payload, animeId, epNum) {
-  const out = [];
-  const seen = {};
-  const tracks = (payload && Array.isArray(payload.tracks)) ? payload.tracks : [];
+async function miruroFetch(url, headers) {
+  const h = Object.assign({}, headers || {});
+  const ck = Object.keys(JAR).map(k => `${k}=${JAR[k]}`).join('; ');
+  if (ck) h['Cookie'] = ck;
+  const res = await fetch(url, { headers: h, credentials: 'include' });
+  absorbCookies(res);
+  return res;
+}
 
-  tracks.forEach(function (tr) {
-    const trackName = String(tr.track || 'sub').toUpperCase();
-    const subs = normalizeSubtitles(tr.subtitles);
-    const providers = Array.isArray(tr.providers) ? tr.providers : [];
+const OBF_BYTES = (() => {
+  const arr = new Uint8Array(PROXY_OBF_KEY.length / 2);
+  for (let i = 0; i < PROXY_OBF_KEY.length; i += 2) arr[i / 2] = parseInt(PROXY_OBF_KEY.slice(i, i + 2), 16);
+  return arr;
+})();
 
-    providers.forEach(function (prov) {
-      const provName = prov.provider || 'provider';
-      const provSubs = prov.subtitles && prov.subtitles.length ? normalizeSubtitles(prov.subtitles) : subs;
-      const servers = Array.isArray(prov.servers) ? prov.servers : [];
-
-      servers.forEach(function (srv) {
-        const srvName = srv.server || 'Server';
-        const srvHeaders = Object.assign(
-          { 'User-Agent': UA, 'Referer': SITE + '/' },
-          srv.headers || {}
-        );
-        const streams = Array.isArray(srv.streams) ? srv.streams : [];
-
-        streams.forEach(function (st) {
-          if (!st || !st.url || seen[st.url]) return;
-          seen[st.url] = 1;
-          const quality = st.quality || st.resolution || (st.format === 'hls' ? 'HLS' : 'Auto');
-          const label = 'Miruro \u2022 ' + provName + ' (' + srvName + ') \u2022 ' + trackName;
-          out.push({
-            name: label,
-            title: label,
-            url: st.url,
-            quality: String(quality),
-            headers: srvHeaders,
-            subtitles: provSubs
-          });
-        });
-      });
-    });
-  });
-
+function base64UrlEncode(bytes) {
+  const c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  let out = '', i = 0;
+  for (; i + 2 < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += c[(n >> 18) & 63] + c[(n >> 12) & 63] + c[(n >> 6) & 63] + c[n & 63];
+  }
+  if (i < bytes.length) {
+    const rem = bytes.length - i, n = (bytes[i] << 16) | (rem === 2 ? (bytes[i + 1] << 8) : 0);
+    out += c[(n >> 18) & 63] + c[(n >> 12) & 63] + (rem === 2 ? c[(n >> 6) & 63] : '');
+  }
   return out;
 }
 
-async function getStreams(tmdbId, mediaType, season, episode) {
-  LAST_ERR = '';
-  ERRS = [];
+function obfuscateProxyUrl(targetUrl, id, ep) {
+  if (!targetUrl || targetUrl.startsWith(PROXY_A) || targetUrl.startsWith(PROXY_B)) return targetUrl;
+  const enc = new TextEncoder().encode(targetUrl);
+  for (let i = 0; i < enc.length; i++) enc[i] ^= OBF_BYTES[i % OBF_BYTES.length];
+  let h = 2166136261, s = `${id}|${ep}`;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return ((h >>> 0) % 2 === 0 ? PROXY_A : PROXY_B) + base64UrlEncode(enc);
+}
 
-  const type = mediaType === 'movie' ? 'movie' : 'tv';
-  const sNum = parseInt(season, 10) || 1;
-  const eNum = parseInt(episode, 10) || 1;
+async function decodeCatalogResponse(res) {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (ct.includes('octet-stream')) {
+    const buf = new Uint8Array(await res.arrayBuffer()), key = new TextEncoder().encode(CATALOG_KEY);
+    for (let i = 0; i < buf.length; i++) buf[i] ^= key[i % key.length];
+    const ds = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return JSON.parse(await new Response(ds).text());
+  }
+  const txt = await res.text();
+  if (txt.trim().startsWith('<')) throw new Error('Received HTML instead of API JSON');
+  return JSON.parse(txt);
+}
 
-  try {
-    const info = await resolveTmdb(tmdbId, type);
-    const anilistId = await searchAniListByTitles(info.titles);
-    if (!anilistId) {
-      fail('no AniList match for ' + (info.titles[0] || tmdbId));
-      return SHOW_ERRORS ? errEntry(info.titles[0]) : [];
-    }
+function norm(s) {
+  return String(s || '').toLowerCase().replace(/['\u2019]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
 
-    const epTarget = type === 'tv' ? absoluteEpisode(info, sNum, eNum) : 1;
-    const candidates = type === 'tv' && epTarget !== eNum ? [epTarget, eNum] : [epTarget];
+async function resolveMetadata(rawId, type) {
+  let id = String(rawId || '').trim();
+  const kind = type === 'movie' ? 'movie' : 'tv';
+  const imdb = /tt\d{5,}/.exec(id);
+  if (imdb) {
+    const f = await (await fetch(`${TMDB_API}/find/${imdb[0]}?api_key=${TMDB_KEY}&external_source=imdb_id`)).json();
+    const list = (kind === 'movie' ? f.movie_results : f.tv_results) || [];
+    if (!list.length) throw new Error('IMDb ID not on TMDB');
+    id = String(list[0].id);
+  } else {
+    const m = /(\d+)\s*$/.exec(id.replace(/^tmdb[:\-]?/i, ''));
+    if (!m) throw new Error('Invalid ID: ' + id);
+    id = m[1];
+  }
+  const r = await fetch(`${TMDB_API}/${kind}/${id}?api_key=${TMDB_KEY}&language=en-US`);
+  if (!r.ok) throw new Error('TMDB HTTP ' + r.status);
+  const j = await r.json();
+  return { title: j.name || j.title || j.original_name || j.original_title };
+}
 
-    for (let i = 0; i < candidates.length; i++) {
-      const ep = candidates[i];
-      const ref = SITE + '/watch?id=' + encodeURIComponent(anilistId) + '&ep=' + ep;
-      const playUrl = SITE + '/api/v1/anime/' + encodeURIComponent(anilistId) + '/episodes/' + ep + '/play';
+async function findAniListId(meta, season) {
+  const q = season > 1 ? `${meta.title} Season ${season}` : meta.title;
+  const res = await fetch(ANILIST_API, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify({
+      query: 'query($s:String){Page(page:1,perPage:8){media(search:$s,type:ANIME){id title{romaji english}}}}',
+      variables: { s: q }
+    })
+  });
+  if (!res.ok) throw new Error('AniList HTTP ' + res.status);
+  const list = (await res.json())?.data?.Page?.media || [];
+  if (!list.length) throw new Error('No AniList match for: ' + q);
+  const tNorm = norm(q);
+  const best = list.find(it => [it.title?.english, it.title?.romaji].map(norm).includes(tNorm)) || list[0];
+  return best.id;
+}
 
-      const res = await fetch(playUrl, { headers: apiHeaders(ref) });
-      if (!res.ok) {
-        fail('play HTTP ' + res.status + ' ep ' + ep);
-        continue;
+function isArabicSub(sub) {
+  if (!sub || !sub.file) return false;
+  const l = String(sub.language || '').toLowerCase().trim(), b = String(sub.label || '').toLowerCase().trim();
+  return l === 'ar' || l === 'ara' || l.startsWith('ar-') || b.includes('arabic') || b.includes('عرب');
+}
+
+function apiHeaders(ref) {
+  return Object.assign({
+    'User-Agent': UA, 'Accept': 'application/json, application/octet-stream, */*',
+    'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8', 'Origin': SITE, 'Referer': ref,
+    'X-Miruro-Content-Filter': 'all', 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty'
+  }, CH);
+}
+
+async function getMiruroInternalId(anilistId) {
+  const res = await miruroFetch(`${SITE}/api/v1/anime?anilist_id_in=${encodeURIComponent(anilistId)}&limit=100`, apiHeaders(`${SITE}/`));
+  if (!res.ok) throw new Error(`Lookup HTTP ${res.status}`);
+  const rawData = (await decodeCatalogResponse(res))?.data;
+  const item = Array.isArray(rawData) ? rawData[0] : rawData;
+  if (!item || !item.id) throw new Error(`Not on Miruro (AL:${anilistId})`);
+  return item.id;
+}
+
+async function fetchMiruroPlayback(internalId, anilistId, episode) {
+  const res = await miruroFetch(
+    `${SITE}/api/v1/anime/${encodeURIComponent(internalId)}/episodes/${episode}/play`,
+    apiHeaders(`${SITE}/watch?id=${anilistId}&ep=${episode}`)
+  );
+  if (!res.ok) throw new Error(`play HTTP ${res.status} ep ${episode}`);
+  const data = await decodeCatalogResponse(res);
+  const arStreams = [], otherSubStreams = [];
+
+  for (const trackObj of (data?.tracks || [])) {
+    const trackType = String(trackObj.track || '').toLowerCase();
+    if (trackType === 'dub') continue;
+    for (const prov of (trackObj.providers || [])) {
+      const provName = prov.provider || 'Miruro', allSubs = prov.subtitles || [];
+      const arSubs = allSubs.filter(isArabicSub).map((s, i) => ({ url: s.file, lang: i === 0 ? 'العربية' : `العربية (${i + 1})` }));
+      const hasAr = arSubs.length > 0;
+      const finalSubs = hasAr ? arSubs : allSubs.filter(s => s && s.file).map(s => ({ url: s.file, lang: s.label || s.language || 'English' }));
+      const target = hasAr ? arStreams : otherSubStreams;
+      const badge = hasAr ? 'AR' : (trackType === 'ssub' ? 'Soft-Sub' : 'Hard-Sub');
+      const note = hasAr ? 'ترجمة عربية' : 'ترجمة أجنبية';
+
+      for (const srv of (prov.servers || [])) {
+        const srvName = srv.server || 'Server', srvHeaders = Object.assign({ 'User-Agent': UA }, srv.headers || {});
+        for (const st of (srv.streams || [])) {
+          if (!st.url) continue;
+          const qual = st.quality || (st.resolution ? `${st.resolution}p` : 'Auto');
+          target.push({ name: `Miruro [${badge}] - ${provName}`, title: `${srvName} [${qual}] • ${note}`, url: st.url, quality: qual, headers: srvHeaders, subtitles: finalSubs });
+          if (INCLUDE_PROXY) {
+            target.push({ name: `Miruro [${badge} Proxy] - ${provName}`, title: `${srvName} Proxy [${qual}] • ${note}`, url: obfuscateProxyUrl(st.url, internalId, episode), quality: qual, headers: { 'Referer': `${SITE}/`, 'Origin': SITE, 'User-Agent': UA }, subtitles: finalSubs });
+          }
+        }
       }
-
-      const payload = await decodeCatalogBody(res);
-      const streams = parsePlayPayload(payload, anilistId, ep);
-      if (streams.length) return streams;
-      fail('no direct streams in ep ' + ep);
     }
+  }
+  return arStreams.concat(otherSubStreams);
+}
 
-    return SHOW_ERRORS ? errEntry(info.titles[0]) : [];
-  } catch (e) {
-    fail(e && e.message ? e.message : String(e));
-    return SHOW_ERRORS ? errEntry('') : [];
+async function getStreams(tmdbId, mediaType, season, episode) {
+  LAST_ERR = ''; JAR = {};
+  try {
+    const s = parseInt(season, 10) || 1, ep = parseInt(episode, 10) || 1;
+    await miruroFetch(`${SITE}/`, Object.assign({ 'User-Agent': UA, 'Accept': 'text/html,*/*;q=0.8', 'Upgrade-Insecure-Requests': '1' }, CH)).catch(() => {});
+    const meta = await resolveMetadata(tmdbId, mediaType);
+    const anilistId = await findAniListId(meta, s);
+    const internalId = await getMiruroInternalId(anilistId);
+    const streams = await fetchMiruroPlayback(internalId, anilistId, ep);
+    if (!streams.length && SHOW_ERRORS) return [{ name: 'Miruro [Empty]', title: LAST_ERR || `No subbed streams (ep ${ep})`, url: `${SITE}/` }];
+    return streams;
+  } catch (err) {
+    fail(err.message || err);
+    return SHOW_ERRORS ? [{ name: 'Miruro [Error]', title: LAST_ERR, url: `${SITE}/` }] : [];
   }
 }
 
-if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { getStreams: getStreams };
-}
-if (typeof globalThis !== 'undefined') {
-  globalThis.getStreams = getStreams;
-}
+if (typeof module !== 'undefined') module.exports = { getStreams };
