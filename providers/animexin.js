@@ -2,10 +2,20 @@
 // Flow: TMDB title -> search animexin.dev -> episode page -> decode server
 // <option> values (base64 iframe) -> keep ONLY "All Sub" servers matching
 // ALLOWED (Dood / Dailymotion / Rumble) -> resolve -> quality list.
+// + Subtitles: fetched from local Termux server, time-shifted directly
+//   in the addon, and attached as `subtitles`.
 
 const BASE = "https://animexin.dev";
 const TMDB_KEY = "4d15cca3b68f75e9a08080dbe6a0568b";
 const SUBS_API = "http://127.0.0.1:8787";
+
+// إزاحة الترجمة بالثواني (مثال: -75 لتقديم الترجمة 75 ثانية عند قص المقدمة)
+const DEFAULT_SUB_SHIFT = 0;
+
+// إزاحة مخصّصة حسب tmdbId (اختياري)
+const SHIFT_BY_TMDB = {
+  // مثال: "236994": -75,
+};
 
 const UA = {
   "User-Agent":
@@ -92,27 +102,105 @@ async function getTitles(tmdbId, mediaType) {
   return [j.name || j.title, j.original_name || j.original_title].filter(Boolean);
 }
 
-function normalizeSubItems(items) {
-  return (Array.isArray(items) ? items : [])
-    .filter((item) => item && item.url)
-    .map((item) => {
-      const lang = String(item.lang || item.language || "ar").toLowerCase();
-      const lbl = item.label || item.name || `WeTV (${lang})`;
-      return {
-        url: String(item.url),
-        lang,
-        language: lang,
-        label: lbl,
-        name: lbl,
-        format: String(item.url).toLowerCase().includes(".srt") ? "srt" : "vtt",
-      };
-    });
+// ---------- SRT shifting inside the addon ----------
+function toMs(h, m, s, ms) {
+  return ((parseInt(h, 10) * 3600 + parseInt(m, 10) * 60 + parseInt(s, 10)) * 1000) + parseInt(ms, 10);
 }
 
-async function getSubtitles(tmdbId, season, episode) {
+function pad2(n) {
+  return n < 10 ? "0" + n : String(n);
+}
+
+function pad3(n) {
+  if (n < 10) return "00" + n;
+  if (n < 100) return "0" + n;
+  return String(n);
+}
+
+function fmtSrtMs(val) {
+  const v = Math.max(0, Math.round(val));
+  const h = Math.floor(v / 3600000);
+  const remH = v % 3600000;
+  const m = Math.floor(remH / 60000);
+  const remM = remH % 60000;
+  const s = Math.floor(remM / 1000);
+  const ms = remM % 1000;
+  return `${pad2(h)}:${pad2(m)}:${pad2(s)},${pad3(ms)}`;
+}
+
+function shiftSrtText(srtText, shiftSeconds) {
+  const offsetMs = Math.round(Number(shiftSeconds || 0) * 1000);
+  if (!offsetMs) return String(srtText || "");
+  const clean = String(srtText || "").replace(/^\uFEFF/, "");
+  return clean.replace(
+    /(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})/g,
+    (_, h1, m1, s1, ms1, h2, m2, s2, ms2) => {
+      const start = toMs(h1, m1, s1, ms1) + offsetMs;
+      const end = toMs(h2, m2, s2, ms2) + offsetMs;
+      if (end <= 0) return "00:00:00,000 --> 00:00:00,001";
+      const safeStart = Math.max(0, start);
+      const safeEnd = Math.max(safeStart + 200, end);
+      return `${fmtSrtMs(safeStart)} --> ${fmtSrtMs(safeEnd)}`;
+    }
+  );
+}
+
+async function shiftSubtitleItem(item, shiftSeconds) {
+  const lang = String(item.lang || item.language || "ar").toLowerCase();
+  const baseLbl = item.label || item.name || `WeTV (${lang})`;
+  const srcUrl = String(item.url || "");
+  if (!srcUrl) return null;
+
+  const shiftNum = Number(shiftSeconds || 0);
+  if (!shiftNum) {
+    return {
+      url: srcUrl,
+      lang,
+      language: lang,
+      label: baseLbl,
+      name: baseLbl,
+      format: srcUrl.toLowerCase().includes(".srt") ? "srt" : "vtt",
+    };
+  }
+
+  try {
+    const res = await fetchWithTimeout(srcUrl, {}, 5000);
+    if (!res || !res.ok) throw new Error("sub fetch failed");
+    const rawSrt = await res.text();
+    const shiftedSrt = shiftSrtText(rawSrt, shiftNum);
+    const dataUrl = "data:text/plain;charset=utf-8," + encodeURIComponent(shiftedSrt);
+    const shiftTag = (shiftNum > 0 ? "+" : "") + shiftNum + "s";
+    const lbl = `${baseLbl} [${shiftTag}]`;
+    return {
+      url: dataUrl,
+      lang,
+      language: lang,
+      label: lbl,
+      name: lbl,
+      format: "srt",
+    };
+  } catch (e) {
+    DIAG.push("shift:err");
+    return {
+      url: srcUrl,
+      lang,
+      language: lang,
+      label: baseLbl,
+      name: baseLbl,
+      format: srcUrl.toLowerCase().includes(".srt") ? "srt" : "vtt",
+    };
+  }
+}
+
+async function getSubtitles(tmdbId, season, episode, shiftSeconds) {
   try {
     const s = Number(season || 1);
     const ep = Number(episode || 1);
+    const effectiveShift =
+      typeof shiftSeconds === "number"
+        ? shiftSeconds
+        : (SHIFT_BY_TMDB[String(tmdbId)] !== undefined ? SHIFT_BY_TMDB[String(tmdbId)] : DEFAULT_SUB_SHIFT);
+
     const endpoint =
       `${SUBS_API}/subs?tmdb=${encodeURIComponent(tmdbId)}` +
       `&s=${encodeURIComponent(s)}` +
@@ -121,8 +209,11 @@ async function getSubtitles(tmdbId, season, episode) {
     if (r && r.ok) {
       const j = await r.json();
       const list = Array.isArray(j) ? j : (j && Array.isArray(j.subtitles) ? j.subtitles : []);
-      DIAG.push("subs:" + list.length);
-      return normalizeSubItems(list);
+      DIAG.push("subs:" + list.length + (effectiveShift ? ":shift" + effectiveShift : ""));
+      const mapped = await Promise.all(
+        list.filter((it) => it && it.url).map((it) => shiftSubtitleItem(it, effectiveShift))
+      );
+      return mapped.filter(Boolean);
     }
     DIAG.push("subs:0");
     return [];
