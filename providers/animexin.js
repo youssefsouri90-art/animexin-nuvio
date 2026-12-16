@@ -1,37 +1,29 @@
 // Animexin provider for Nuvio (QuickJS runtime: no DOM, no Node APIs).
-// Flow: TMDB title -> search animexin.dev -> episode page -> decode server
-// <option> values (base64 iframe) -> keep ONLY "All Sub" servers matching
-// ALLOWED (Dailymotion / Rumble / Dood) -> resolve -> quality list.
-// + Subtitles: fetched from a local Termux server and attached
-//   to every stream as `subtitles`.
+// Priority: Dood (my3cloud / dood domains) first for single-file MP4 with audio,
+// then Dailymotion / Rumble (only non-split-audio streams).
 
 const BASE = "https://animexin.dev";
 const TMDB_KEY = "4d15cca3b68f75e9a08080dbe6a0568b";
-
-// Local Termux server that returns subtitles (see wetv_server.py).
 const SUBS_API = "http://127.0.0.1:8787";
 
-// Site / TMDB / Rumble / Dood: mobile UA (works with the site).
 const UA = {
   "User-Agent":
     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
 };
-// Dailymotion: desktop UA.
 const UA_DM = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
 };
 
-// Allowed servers, in priority order.
+// Dood first (single MP4 stream with embedded audio), then Dailymotion & Rumble.
 const ALLOWED = [
+  { key: "Dood", label: /dood/i, url: /dood|d000d|ds2play|dsvplay|d0o0d|do7go|vide0\.net|my3cloud/i },
   { key: "Dailymotion", label: /dailymotion/i, url: /dailymotion\.com/i },
   { key: "Rumble", label: /rumble/i, url: /rumble\.com/i },
-  { key: "Dood", label: /dood/i, url: /dood|d000d|ds2play|dsvplay|d0o0d|do7go|vide0\.net|my3cloud/i },
 ];
 
 const DIAG = [];
 
-// ---------- helpers ----------
 function b64decode(str) {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   str = String(str).replace(/[^A-Za-z0-9+/]/g, "");
@@ -91,7 +83,6 @@ async function fetchWithTimeout(url, options = {}, ms = 4000) {
   return await fetch(url, options);
 }
 
-// ---------- TMDB ----------
 async function getTitles(tmdbId, mediaType) {
   const type = mediaType === "movie" ? "movie" : "tv";
   const r = await fetch(
@@ -101,7 +92,6 @@ async function getTitles(tmdbId, mediaType) {
   return [j.name || j.title, j.original_name || j.original_title].filter(Boolean);
 }
 
-// ---------- Local Termux subtitles ----------
 function normalizeSubItems(items) {
   return (Array.isArray(items) ? items : [])
     .filter((item) => item && item.url)
@@ -142,7 +132,6 @@ async function getSubtitles(tmdbId, season, episode) {
   }
 }
 
-// ---------- site ----------
 async function search(query) {
   const html = await getText(`${BASE}/?s=${encodeURIComponent(query)}`);
   const results = [], seen = {};
@@ -200,7 +189,6 @@ function extractServers(html) {
   return servers;
 }
 
-// Keep ONLY "All Sub" servers matching ALLOWED, ordered by ALLOWED priority.
 function filterServers(servers) {
   const out = [], seen = {};
   servers.forEach((s) => {
@@ -216,7 +204,6 @@ function filterServers(servers) {
   return out;
 }
 
-// ---------- quality handling ----------
 function qualityLabel(h) {
   if (h >= 2000) return "2160p (4K)";
   if (h >= 1400) return "1440p";
@@ -233,36 +220,21 @@ function absUrl(base, rel) {
   return base.replace(/[^\/]*$/, "") + rel;
 }
 
-function parseAttr(line, key) {
-  const m = new RegExp(`(?:^|,)${key}=(?:"([^"]+)"|([^,\\s]+))`).exec(line);
-  return m ? (m[1] || m[2] || "") : "";
-}
-
+// Skip HLS manifests that split audio into external EXT-X-MEDIA TYPE=AUDIO tracks,
+// because Nuvio's player does not merge external audio renditions automatically.
 async function expandHls(masterUrl, hdrs) {
-  const out = [{ url: masterUrl, quality: "Auto", height: 0, master: true }];
   try {
     const txt = await getText(masterUrl, hdrs);
     if (txt.indexOf("#EXTM3U") !== 0) {
       DIAG.push("master?" + txt.length + ":" + txt.slice(0, 30).replace(/\s+/g, " "));
-      return out;
+      return [];
     }
+    if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/i.test(txt)) {
+      DIAG.push("skip-split-audio");
+      return [];
+    }
+    const out = [{ url: masterUrl, quality: "Auto", height: 0, master: true }];
     const lines = txt.split(/\r?\n/);
-
-    const audioByGroup = {};
-    for (let i = 0; i < lines.length; i++) {
-      const ln = lines[i];
-      if (ln.indexOf("#EXT-X-MEDIA") !== 0) continue;
-      if (parseAttr(ln, "TYPE").toUpperCase() !== "AUDIO") continue;
-      const grp = parseAttr(ln, "GROUP-ID");
-      const uri = parseAttr(ln, "URI");
-      if (grp && uri && !audioByGroup[grp]) {
-        audioByGroup[grp] = absUrl(masterUrl, uri);
-      }
-    }
-    if (Object.keys(audioByGroup).length) {
-      DIAG.push("hls-audio:" + Object.keys(audioByGroup).length);
-    }
-
     const byHeight = {};
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -281,30 +253,24 @@ async function expandHls(masterUrl, hdrs) {
       if (!h) continue;
       const bw = parseInt((/(?:^|[,:])BANDWIDTH=(\d+)/.exec(line) || [0, 0])[1], 10);
       const avc = /avc1/i.test(line);
-      const audioGrp = parseAttr(line, "AUDIO");
-      const audioUrl = (audioGrp && audioByGroup[audioGrp]) || "";
       const cur = byHeight[h];
       if (!cur || (avc && !cur.avc) || (avc === cur.avc && bw > cur.bw)) {
-        byHeight[h] = { url: absUrl(masterUrl, next), height: h, bw: bw, avc: avc, audioUrl: audioUrl };
+        byHeight[h] = { url: absUrl(masterUrl, next), height: h, bw: bw, avc: avc };
       }
     }
     const hs = Object.keys(byHeight).map(Number).sort((x, y) => y - x);
     if (hs.length) {
       out[0].quality = "Auto (up to " + qualityLabel(hs[0]) + ")";
       out[0].height = hs[0];
-      hs.forEach((h) => {
-        const item = { url: byHeight[h].url, quality: qualityLabel(h), height: h };
-        if (byHeight[h].audioUrl) item.audioUrl = byHeight[h].audioUrl;
-        out.push(item);
-      });
+      hs.forEach((h) => out.push({ url: byHeight[h].url, quality: qualityLabel(h), height: h }));
     }
+    return out;
   } catch (e) {}
-  return out;
+  return [];
 }
 
 const maxH = (links) => links.reduce((m, l) => Math.max(m, l.height || 0), 0);
 
-// ---------- Dailymotion ----------
 async function fetchJsonSafe(u, h) {
   try {
     const r = await fetch(u, { headers: h });
@@ -331,7 +297,7 @@ async function linksFromMeta(j, H) {
   const auto = q.auto && q.auto[0];
   if (auto && auto.url) {
     let hls = await expandHls(auto.url, UA_DM);
-    if (hls.length === 1) hls = await expandHls(auto.url, H);
+    if (!hls.length) hls = await expandHls(auto.url, H);
     hls.forEach((l) => { if (l.master || !seenH[l.height]) out.push(l); });
   }
   return out;
@@ -371,20 +337,6 @@ async function resolveDailymotion(url, pageUrl) {
     if (maxH(links) > maxH(best) || (!best.length && links.length)) { best = links; bestName = at.name; }
     if (maxH(best) >= 2000) break;
   }
-  if (maxH(best) < 1000) {
-    try {
-      const j0 = await fetchJsonSafe(full, H);
-      const xid = j0 && (j0.id || j0.video_id);
-      if (xid && xid !== id) {
-        const j = await fetchJsonSafe(`https://www.dailymotion.com/player/metadata/video/${xid}?embedder=${encodeURIComponent(ref)}&dmV1st=${v1}&dmTs=${ts}`, H);
-        if (j) {
-          const links = await linksFromMeta(j, H);
-          DIAG.push("dm-xid:" + (links.map((l) => l.height).filter(Boolean).sort((x, y) => x - y).join("/") || "auto"));
-          if (maxH(links) > maxH(best)) { best = links; bestName = "xid"; }
-        }
-      }
-    } catch (e) {}
-  }
   best.forEach((o) => {
     o.info = bestName;
     o.hdrs = Object.assign({}, UA_DM);
@@ -392,7 +344,6 @@ async function resolveDailymotion(url, pageUrl) {
   return best;
 }
 
-// ---------- Rumble ----------
 async function resolveRumble(url, pageUrl) {
   const id = (/\/embed\/([^/?]+)/.exec(url) || [])[1];
   if (!id) return [];
@@ -430,7 +381,6 @@ async function resolveRumble(url, pageUrl) {
   return out;
 }
 
-// ---------- Dood ----------
 async function resolveDood(url, pageUrl) {
   let embed = url.replace(/\/d\//, "/e/");
   const r = await fetch(embed, { headers: Object.assign({}, UA, { Referer: pageUrl || BASE + "/" }) });
@@ -458,7 +408,6 @@ async function resolve(server, pageUrl) {
   return [];
 }
 
-// ---------- entry point ----------
 async function getStreams(tmdbId, mediaType, season, episode) {
   const dbg = [];
   DIAG.length = 0;
@@ -495,7 +444,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     results.forEach(({ s, links }) => {
       links.sort((a, b) => b.height - a.height);
       links.forEach((l) => {
-        const item = {
+        streams.push({
           name: "Animexin",
           title: s.kind + (s.label ? " - " + s.label : "") + (l.info ? " (" + l.info + ")" : ""),
           url: l.url,
@@ -503,9 +452,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
           headers: l.hdrs || UA,
           provider: "animexin",
           subtitles: subs,
-        };
-        if (l.audioUrl) item.audioUrl = l.audioUrl;
-        streams.push(item);
+        });
       });
     });
     return streams.length ? streams : fail("no playable streams");
