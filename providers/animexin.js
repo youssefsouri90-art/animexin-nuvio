@@ -1,7 +1,7 @@
 // Animexin provider for Nuvio (QuickJS runtime: no DOM, no Node APIs).
 // Flow: TMDB title -> search animexin.dev -> episode page -> decode server
-// <option> values (base64 iframe) -> keep ONLY the allowed servers
-// (Dailymotion AX / Rumble AX / Dood AX) -> resolve -> quality list.
+// <option> values (base64 iframe) -> keep ONLY "All Sub" servers matching
+// ALLOWED (Dailymotion / Rumble / Dood) -> resolve -> quality list.
 // + Subtitles: fetched from a local Termux server and attached
 //   to every stream as `subtitles`.
 
@@ -16,18 +16,17 @@ const UA = {
   "User-Agent":
     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
 };
-// Dailymotion only: desktop UA (Dailymotion serves higher qualities to desktop).
+// Dailymotion: desktop UA (matches metadata & HLS master requests).
 const UA_DM = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
 };
 
-// Allowed servers, in priority order. Matched against the option label first,
-// then against the iframe URL. Everything else is ignored.
+// Allowed servers, in priority order.
 const ALLOWED = [
   { key: "Dailymotion", label: /dailymotion/i, url: /dailymotion\.com/i },
   { key: "Rumble", label: /rumble/i, url: /rumble\.com/i },
-  { key: "Dood", label: /dood/i, url: /dood|d000d|ds2play|dsvplay|d0o0d|do7go|vide0\.net/i },
+  { key: "Dood", label: /dood/i, url: /dood|d000d|ds2play|dsvplay|d0o0d|do7go|vide0\.net|my3cloud/i },
 ];
 
 const DIAG = [];
@@ -103,7 +102,6 @@ async function getTitles(tmdbId, mediaType) {
 }
 
 // ---------- Local Termux subtitles ----------
-// Never throws: on any failure returns [] so playback is not affected.
 function normalizeSubItems(items) {
   return (Array.isArray(items) ? items : [])
     .filter((item) => item && item.url)
@@ -199,18 +197,14 @@ function extractServers(html) {
     const src = /<iframe[^>]+src=["']([^"']+)["']/i.exec(decoded);
     if (src) servers.push({ label: m[2].trim(), url: src[1].replace(/&amp;/g, "&").replace(/^\/\//, "https://") });
   }
-  // fallback: default iframe in the page
-  if (!servers.length) {
-    const f = /<iframe[^>]+src=["']([^"']+)["']/i.exec(html);
-    if (f) servers.push({ label: "Default", url: f[1].replace(/&amp;/g, "&").replace(/^\/\//, "https://") });
-  }
   return servers;
 }
 
-// Keep only Dailymotion / Rumble / Dood servers, ordered by ALLOWED priority.
+// Keep ONLY "All Sub" servers matching ALLOWED, ordered by ALLOWED priority.
 function filterServers(servers) {
   const out = [], seen = {};
   servers.forEach((s) => {
+    if (!/\ball\s*sub\b/i.test(s.label)) return;
     let idx = ALLOWED.findIndex((a) => a.label.test(s.label));
     if (idx < 0) idx = ALLOWED.findIndex((a) => a.url.test(s.url));
     if (idx < 0) return;
@@ -239,12 +233,36 @@ function absUrl(base, rel) {
   return base.replace(/[^\/]*$/, "") + rel;
 }
 
+function parseAttr(line, key) {
+  const m = new RegExp(`(?:^|,)${key}=(?:"([^"]+)"|([^,\\s]+))`).exec(line);
+  return m ? (m[1] || m[2] || "") : "";
+}
+
 async function expandHls(masterUrl, hdrs) {
   const out = [{ url: masterUrl, quality: "Auto", height: 0, master: true }];
   try {
     const txt = await getText(masterUrl, hdrs);
-    if (txt.indexOf("#EXTM3U") !== 0) DIAG.push("master?" + txt.length + ":" + txt.slice(0, 30).replace(/\s+/g, " "));
+    if (txt.indexOf("#EXTM3U") !== 0) {
+      DIAG.push("master?" + txt.length + ":" + txt.slice(0, 30).replace(/\s+/g, " "));
+      return out;
+    }
     const lines = txt.split(/\r?\n/);
+
+    // Map audio GROUP-ID -> audio track URL when separate TYPE=AUDIO renditions exist
+    const audioByGroup = {};
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if (ln.indexOf("#EXT-X-MEDIA") !== 0) continue;
+      if (parseAttr(ln, "TYPE").toUpperCase() !== "AUDIO") continue;
+      const grp = parseAttr(ln, "GROUP-ID");
+      const uri = parseAttr(ln, "URI");
+      if (grp && uri && !audioByGroup[grp]) {
+        audioByGroup[grp] = absUrl(masterUrl, uri);
+      }
+    }
+    const hasSplitAudio = Object.keys(audioByGroup).length > 0;
+    if (hasSplitAudio) DIAG.push("hls-audio:" + Object.keys(audioByGroup).length);
+
     const byHeight = {};
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -259,22 +277,26 @@ async function expandHls(masterUrl, hdrs) {
       const nm = /NAME="?(\d{3,4})p?"?/.exec(line);
       const hRaw = res ? parseInt(res[2], 10) : nm ? parseInt(nm[1], 10) : 0;
       const wRaw = res ? parseInt(res[1], 10) : 0;
-      // scope/letterboxed video (e.g. 1280x544) is really the 720p tier
       const h = Math.max(hRaw, Math.round((wRaw * 9) / 16));
       if (!h) continue;
       const bw = parseInt((/(?:^|[,:])BANDWIDTH=(\d+)/.exec(line) || [0, 0])[1], 10);
       const avc = /avc1/i.test(line);
+      const audioGrp = parseAttr(line, "AUDIO");
+      const audioUrl = (audioGrp && audioByGroup[audioGrp]) || "";
       const cur = byHeight[h];
-      // one entry per quality; prefer H.264 (plays everywhere), then bitrate
       if (!cur || (avc && !cur.avc) || (avc === cur.avc && bw > cur.bw)) {
-        byHeight[h] = { url: absUrl(masterUrl, next), height: h, bw: bw, avc: avc };
+        byHeight[h] = { url: absUrl(masterUrl, next), height: h, bw: bw, avc: avc, audioUrl: audioUrl };
       }
     }
     const hs = Object.keys(byHeight).map(Number).sort((x, y) => y - x);
     if (hs.length) {
       out[0].quality = "Auto (up to " + qualityLabel(hs[0]) + ")";
       out[0].height = hs[0];
-      hs.forEach((h) => out.push({ url: byHeight[h].url, quality: qualityLabel(h), height: h }));
+      hs.forEach((h) => {
+        const item = { url: byHeight[h].url, quality: qualityLabel(h), height: h };
+        if (byHeight[h].audioUrl) item.audioUrl = byHeight[h].audioUrl;
+        out.push(item);
+      });
     }
   } catch (e) {}
   return out;
@@ -349,7 +371,6 @@ async function resolveDailymotion(url, pageUrl) {
     if (maxH(links) > maxH(best) || (!best.length && links.length)) { best = links; bestName = at.name; }
     if (maxH(best) >= 2000) break;
   }
-  // Some private embeds (video=k...) map to a public id (x...); ask for that too.
   if (maxH(best) < 1000) {
     try {
       const j0 = await fetchJsonSafe(full, H);
@@ -364,7 +385,10 @@ async function resolveDailymotion(url, pageUrl) {
       }
     } catch (e) {}
   }
-  best.forEach((o) => { o.info = bestName; o.hdrs = UA; });
+  best.forEach((o) => {
+    o.info = bestName;
+    o.hdrs = Object.assign({}, UA_DM, { Referer: "https://www.dailymotion.com/" });
+  });
   return best;
 }
 
@@ -383,7 +407,6 @@ async function resolveRumble(url, pageUrl) {
     seen[u] = 1;
     out.push({ url: u, quality: qualityLabel(h), height: h, hdrs: PH });
   };
-  // direct files per quality (mp4 / webm)
   [j.ua, j.u].forEach((root) => {
     if (!root) return;
     ["mp4", "webm"].forEach((fmt) => {
@@ -396,7 +419,6 @@ async function resolveRumble(url, pageUrl) {
       });
     });
   });
-  // HLS (both possible locations)
   const hlsUrl =
     (j.ua && j.ua.hls && j.ua.hls.auto && j.ua.hls.auto.url) ||
     (j.u && j.u.hls && j.u.hls.auto && j.u.hls.auto.url);
@@ -410,7 +432,6 @@ async function resolveRumble(url, pageUrl) {
 
 // ---------- Dood ----------
 async function resolveDood(url, pageUrl) {
-  // normalise /d/ID to /e/ID (embed page)
   let embed = url.replace(/\/d\//, "/e/");
   const r = await fetch(embed, { headers: Object.assign({}, UA, { Referer: pageUrl || BASE + "/" }) });
   const html = await r.text();
@@ -424,7 +445,6 @@ async function resolveDood(url, pageUrl) {
   if (!/^https?:/i.test(base)) { DIAG.push("dood:badbase " + base.slice(0, 40)); return []; }
   const link = base + randAlnum(10) + "?token=" + token + "&expiry=" + Date.now();
   DIAG.push("dood:ok");
-  // Dood does not expose the resolution in the page; label as Direct
   return [{ url: link, quality: "Direct", height: 0, hdrs: PH }];
 }
 
@@ -446,7 +466,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   try {
     dbg.push("tmdb=" + tmdbId + " s=" + season + " e=" + episode);
 
-    // Start fetching subtitles right away, in parallel with everything else.
     const subsP = mediaType === "tv" ? getSubtitles(tmdbId, season, episode) : Promise.resolve([]);
 
     const titles = await getTitles(tmdbId, mediaType);
@@ -475,8 +494,8 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     const streams = [];
     results.forEach(({ s, links }) => {
       links.sort((a, b) => b.height - a.height);
-      links.forEach((l) =>
-        streams.push({
+      links.forEach((l) => {
+        const item = {
           name: "Animexin",
           title: s.kind + (s.label ? " - " + s.label : "") + (l.info ? " (" + l.info + ")" : ""),
           url: l.url,
@@ -484,8 +503,10 @@ async function getStreams(tmdbId, mediaType, season, episode) {
           headers: l.hdrs || UA,
           provider: "animexin",
           subtitles: subs,
-        })
-      );
+        };
+        if (l.audioUrl) item.audioUrl = l.audioUrl;
+        streams.push(item);
+      });
     });
     return streams.length ? streams : fail("no playable streams");
   } catch (e) {
