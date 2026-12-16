@@ -2,13 +2,13 @@
 // Flow: TMDB title -> search animexin.dev -> episode page -> decode server
 // <option> values (base64 iframe) -> keep ONLY the allowed servers
 // (Dailymotion AX / Rumble AX / Dood AX) -> resolve -> quality list.
-// + WeTV subtitles: fetched from a local Termux server (yt-dlp) and attached
+// + Subtitles: fetched from a local Termux server and attached
 //   to every stream as `subtitles`.
 
 const BASE = "https://animexin.dev";
 const TMDB_KEY = "4d15cca3b68f75e9a08080dbe6a0568b";
 
-// Local Termux server that returns WeTV subtitles (see wetv_server.py).
+// Local Termux server that returns subtitles (see wetv_server.py).
 const SUBS_API = "http://127.0.0.1:8787";
 
 // Site / TMDB / Rumble / Dood: mobile UA (works with the site).
@@ -89,24 +89,34 @@ async function getTitles(tmdbId, mediaType) {
   return [j.name || j.title, j.original_name || j.original_title].filter(Boolean);
 }
 
-// ---------- WeTV subtitles (local Termux server) ----------
+// ---------- Local Termux subtitles ----------
 // Never throws: on any failure returns [] so playback is not affected.
-async function getSubtitles(tmdbId, episode) {
+async function getSubtitles(tmdbId, season, episode) {
   try {
-    const r = await fetch(
-      `${SUBS_API}/subs?tmdb=${encodeURIComponent(tmdbId)}&ep=${encodeURIComponent(episode || 1)}`
-    );
+    const s = Number(season || 1);
+    const ep = Number(episode || 1);
+    const endpoint =
+      `${SUBS_API}/subs?tmdb=${encodeURIComponent(tmdbId)}` +
+      `&s=${encodeURIComponent(s)}` +
+      `&ep=${encodeURIComponent(ep)}`;
+    const r = await fetch(endpoint);
     const j = await r.json();
     if (!Array.isArray(j)) { DIAG.push("subs:bad"); return []; }
     DIAG.push("subs:" + j.length);
-    // several field names, to cover whatever shape the host app reads
-    return j.map((s) => ({
-      url: s.url,
-      lang: s.lang,
-      language: s.lang,
-      label: s.label,
-      name: s.label,
-    }));
+    return j
+      .filter((item) => item && item.url)
+      .map((item) => {
+        const lang = String(item.lang || item.language || "ar").toLowerCase();
+        const lbl = item.label || item.name || `WeTV (${lang})`;
+        return {
+          url: String(item.url),
+          lang,
+          language: lang,
+          label: lbl,
+          name: lbl,
+          format: String(item.url).toLowerCase().includes(".srt") ? "srt" : "vtt",
+        };
+      });
   } catch (e) {
     DIAG.push("subs:err");
     return [];
@@ -415,8 +425,8 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   try {
     dbg.push("tmdb=" + tmdbId + " s=" + season + " e=" + episode);
 
-    // Start fetching WeTV subtitles right away, in parallel with everything else.
-    const subsP = mediaType === "tv" ? getSubtitles(tmdbId, episode) : Promise.resolve([]);
+    // Start fetching subtitles right away, in parallel with everything else.
+    const subsP = mediaType === "tv" ? getSubtitles(tmdbId, season, episode) : Promise.resolve([]);
 
     const titles = await getTitles(tmdbId, mediaType);
     dbg.push("titles=" + titles.join("|"));
