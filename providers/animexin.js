@@ -79,7 +79,7 @@ function randAlnum(n) {
   return s;
 }
 
-async function fetchWithTimeout(url, options = {}, ms = 3000) {
+async function fetchWithTimeout(url, options = {}, ms = 4000) {
   if (typeof AbortController !== "undefined") {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), ms);
@@ -129,37 +129,13 @@ async function getSubtitles(tmdbId, season, episode) {
       `${SUBS_API}/subs?tmdb=${encodeURIComponent(tmdbId)}` +
       `&s=${encodeURIComponent(s)}` +
       `&ep=${encodeURIComponent(ep)}`;
-    const r = await fetchWithTimeout(endpoint, {}, 3000);
+    const r = await fetchWithTimeout(endpoint, {}, 4000);
     if (r && r.ok) {
       const j = await r.json();
-      if (Array.isArray(j)) {
-        DIAG.push("subs:" + j.length);
-        return normalizeSubItems(j);
-      }
-      if (j && Array.isArray(j.subtitles)) {
-        DIAG.push("subs:" + j.subtitles.length);
-        return normalizeSubItems(j.subtitles);
-      }
+      const list = Array.isArray(j) ? j : (j && Array.isArray(j.subtitles) ? j.subtitles : []);
+      DIAG.push("subs:" + list.length);
+      return normalizeSubItems(list);
     }
-
-    // احتياطي: التحقق من /sub?ep=... إذا لم يرد /subs بمصفوفة
-    const fallbackUrl = `${SUBS_API}/sub?ep=${encodeURIComponent(ep)}`;
-    const fb = await fetchWithTimeout(fallbackUrl, {}, 2500);
-    if (fb && fb.ok) {
-      const lbl = `Arabic (Local WeTV EP ${ep})`;
-      DIAG.push("subs:1(ep)");
-      return [
-        {
-          url: fallbackUrl,
-          lang: "ar",
-          language: "ar",
-          label: lbl,
-          name: lbl,
-          format: "srt",
-        },
-      ];
-    }
-
     DIAG.push("subs:0");
     return [];
   } catch (e) {
