@@ -16,7 +16,7 @@ const UA = {
   "User-Agent":
     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
 };
-// Dailymotion: desktop UA (matches metadata & HLS master requests).
+// Dailymotion: desktop UA.
 const UA_DM = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -248,7 +248,6 @@ async function expandHls(masterUrl, hdrs) {
     }
     const lines = txt.split(/\r?\n/);
 
-    // Map audio GROUP-ID -> audio track URL when separate TYPE=AUDIO renditions exist
     const audioByGroup = {};
     for (let i = 0; i < lines.length; i++) {
       const ln = lines[i];
@@ -260,8 +259,9 @@ async function expandHls(masterUrl, hdrs) {
         audioByGroup[grp] = absUrl(masterUrl, uri);
       }
     }
-    const hasSplitAudio = Object.keys(audioByGroup).length > 0;
-    if (hasSplitAudio) DIAG.push("hls-audio:" + Object.keys(audioByGroup).length);
+    if (Object.keys(audioByGroup).length) {
+      DIAG.push("hls-audio:" + Object.keys(audioByGroup).length);
+    }
 
     const byHeight = {};
     for (let i = 0; i < lines.length; i++) {
@@ -387,7 +387,7 @@ async function resolveDailymotion(url, pageUrl) {
   }
   best.forEach((o) => {
     o.info = bestName;
-    o.hdrs = Object.assign({}, UA_DM, { Referer: "https://www.dailymotion.com/" });
+    o.hdrs = Object.assign({}, UA_DM);
   });
   return best;
 }
@@ -440,7 +440,7 @@ async function resolveDood(url, pageUrl) {
   const pm = /\/pass_md5\/([^'"\s]+)/.exec(html);
   if (!pm) { DIAG.push("dood:nopass len=" + html.length); return []; }
   const token = pm[1].split("/").pop();
-  const PH = Object.assign({}, UA, { Referer: origin + "/" });
+  const PH = Object.assign({}, UA, { Referer: origin + "/", Origin: origin });
   const base = (await getText(origin + "/pass_md5/" + pm[1], Object.assign({}, UA, { Referer: finalUrl }))).trim();
   if (!/^https?:/i.test(base)) { DIAG.push("dood:badbase " + base.slice(0, 40)); return []; }
   const link = base + randAlnum(10) + "?token=" + token + "&expiry=" + Date.now();
