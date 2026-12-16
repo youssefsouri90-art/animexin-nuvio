@@ -79,6 +79,19 @@ function randAlnum(n) {
   return s;
 }
 
+async function fetchWithTimeout(url, options = {}, ms = 3000) {
+  if (typeof AbortController !== "undefined") {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), ms);
+    try {
+      return await fetch(url, Object.assign({}, options, { signal: ctrl.signal }));
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  return await fetch(url, options);
+}
+
 // ---------- TMDB ----------
 async function getTitles(tmdbId, mediaType) {
   const type = mediaType === "movie" ? "movie" : "tv";
@@ -91,6 +104,23 @@ async function getTitles(tmdbId, mediaType) {
 
 // ---------- Local Termux subtitles ----------
 // Never throws: on any failure returns [] so playback is not affected.
+function normalizeSubItems(items) {
+  return (Array.isArray(items) ? items : [])
+    .filter((item) => item && item.url)
+    .map((item) => {
+      const lang = String(item.lang || item.language || "ar").toLowerCase();
+      const lbl = item.label || item.name || `WeTV (${lang})`;
+      return {
+        url: String(item.url),
+        lang,
+        language: lang,
+        label: lbl,
+        name: lbl,
+        format: String(item.url).toLowerCase().includes(".srt") ? "srt" : "vtt",
+      };
+    });
+}
+
 async function getSubtitles(tmdbId, season, episode) {
   try {
     const s = Number(season || 1);
@@ -99,24 +129,39 @@ async function getSubtitles(tmdbId, season, episode) {
       `${SUBS_API}/subs?tmdb=${encodeURIComponent(tmdbId)}` +
       `&s=${encodeURIComponent(s)}` +
       `&ep=${encodeURIComponent(ep)}`;
-    const r = await fetch(endpoint);
-    const j = await r.json();
-    if (!Array.isArray(j)) { DIAG.push("subs:bad"); return []; }
-    DIAG.push("subs:" + j.length);
-    return j
-      .filter((item) => item && item.url)
-      .map((item) => {
-        const lang = String(item.lang || item.language || "ar").toLowerCase();
-        const lbl = item.label || item.name || `WeTV (${lang})`;
-        return {
-          url: String(item.url),
-          lang,
-          language: lang,
+    const r = await fetchWithTimeout(endpoint, {}, 3000);
+    if (r && r.ok) {
+      const j = await r.json();
+      if (Array.isArray(j)) {
+        DIAG.push("subs:" + j.length);
+        return normalizeSubItems(j);
+      }
+      if (j && Array.isArray(j.subtitles)) {
+        DIAG.push("subs:" + j.subtitles.length);
+        return normalizeSubItems(j.subtitles);
+      }
+    }
+
+    // احتياطي: التحقق من /sub?ep=... إذا لم يرد /subs بمصفوفة
+    const fallbackUrl = `${SUBS_API}/sub?ep=${encodeURIComponent(ep)}`;
+    const fb = await fetchWithTimeout(fallbackUrl, {}, 2500);
+    if (fb && fb.ok) {
+      const lbl = `Arabic (Local WeTV EP ${ep})`;
+      DIAG.push("subs:1(ep)");
+      return [
+        {
+          url: fallbackUrl,
+          lang: "ar",
+          language: "ar",
           label: lbl,
           name: lbl,
-          format: String(item.url).toLowerCase().includes(".srt") ? "srt" : "vtt",
-        };
-      });
+          format: "srt",
+        },
+      ];
+    }
+
+    DIAG.push("subs:0");
+    return [];
   } catch (e) {
     DIAG.push("subs:err");
     return [];
