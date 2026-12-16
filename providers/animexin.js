@@ -1,6 +1,7 @@
 // Animexin provider for Nuvio (QuickJS runtime: no DOM, no Node APIs).
-// Priority: Dood (my3cloud / dood domains) first for single-file MP4 with audio,
-// then Dailymotion / Rumble (only non-split-audio streams).
+// Flow: TMDB title -> search animexin.dev -> episode page -> decode server
+// <option> values (base64 iframe) -> keep ONLY "All Sub" servers matching
+// ALLOWED (Dood / Dailymotion / Rumble) -> resolve -> quality list.
 
 const BASE = "https://animexin.dev";
 const TMDB_KEY = "4d15cca3b68f75e9a08080dbe6a0568b";
@@ -15,7 +16,6 @@ const UA_DM = {
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
 };
 
-// Dood first (single MP4 stream with embedded audio), then Dailymotion & Rumble.
 const ALLOWED = [
   { key: "Dood", label: /dood/i, url: /dood|d000d|ds2play|dsvplay|d0o0d|do7go|vide0\.net|my3cloud/i },
   { key: "Dailymotion", label: /dailymotion/i, url: /dailymotion\.com/i },
@@ -220,20 +220,17 @@ function absUrl(base, rel) {
   return base.replace(/[^\/]*$/, "") + rel;
 }
 
-// Skip HLS manifests that split audio into external EXT-X-MEDIA TYPE=AUDIO tracks,
-// because Nuvio's player does not merge external audio renditions automatically.
 async function expandHls(masterUrl, hdrs) {
+  const out = [{ url: masterUrl, quality: "Auto", height: 0, master: true }];
   try {
     const txt = await getText(masterUrl, hdrs);
     if (txt.indexOf("#EXTM3U") !== 0) {
       DIAG.push("master?" + txt.length + ":" + txt.slice(0, 30).replace(/\s+/g, " "));
-      return [];
+      return out;
     }
-    if (/#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/i.test(txt)) {
-      DIAG.push("skip-split-audio");
-      return [];
-    }
-    const out = [{ url: masterUrl, quality: "Auto", height: 0, master: true }];
+    const hasSplitAudio = /#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/i.test(txt);
+    if (hasSplitAudio) DIAG.push("split-audio");
+
     const lines = txt.split(/\r?\n/);
     const byHeight = {};
     for (let i = 0; i < lines.length; i++) {
@@ -264,9 +261,12 @@ async function expandHls(masterUrl, hdrs) {
       out[0].height = hs[0];
       hs.forEach((h) => out.push({ url: byHeight[h].url, quality: qualityLabel(h), height: h }));
     }
+    if (hasSplitAudio) {
+      out.forEach((it) => { it.info = (it.info ? it.info + ", " : "") + "split-audio"; });
+    }
     return out;
   } catch (e) {}
-  return [];
+  return out;
 }
 
 const maxH = (links) => links.reduce((m, l) => Math.max(m, l.height || 0), 0);
@@ -297,7 +297,7 @@ async function linksFromMeta(j, H) {
   const auto = q.auto && q.auto[0];
   if (auto && auto.url) {
     let hls = await expandHls(auto.url, UA_DM);
-    if (!hls.length) hls = await expandHls(auto.url, H);
+    if (hls.length === 1) hls = await expandHls(auto.url, H);
     hls.forEach((l) => { if (l.master || !seenH[l.height]) out.push(l); });
   }
   return out;
@@ -338,7 +338,7 @@ async function resolveDailymotion(url, pageUrl) {
     if (maxH(best) >= 2000) break;
   }
   best.forEach((o) => {
-    o.info = bestName;
+    o.info = o.info ? bestName + " (" + o.info + ")" : bestName;
     o.hdrs = Object.assign({}, UA_DM);
   });
   return best;
