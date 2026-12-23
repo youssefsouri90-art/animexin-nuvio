@@ -1,11 +1,13 @@
 // DonghuaWorld provider for Nuvio (QuickJS: no DOM / Node APIs).
 // Flow: TMDB title -> search donghuaworld.com -> series page (/anime/slug/)
-//       -> episode pages (4K pages first) -> Dailymotion / Rumble / generic embed
+//       -> episode pages (4K pages first) -> playi.donghuaworld.com relay / Dailymotion / Rumble
 //       -> HLS master or direct files -> quality list.
 // + WeTV subtitles: fetched from a local Termux server (yt-dlp) and attached
 //   to every stream as `subtitles`.
 
 const BASE = "https://donghuaworld.com";
+const PLAYI_BASE = "https://playi.donghuaworld.com";
+const RELAY_BASE = "https://playing.donghuaworld.com/";
 const TMDB_KEY = "4d15cca3b68f75e9a08080dbe6a0568b";
 
 // Local Termux server that returns WeTV subtitles (see wetv_server.py).
@@ -16,7 +18,11 @@ const UA = {
   "User-Agent":
     "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
 };
-// Dailymotion only: desktop UA, since it serves higher qualities (up to 4K) to desktop clients.
+// Desktop UA for Dark Server relay/HLS and Dailymotion metadata.
+const UA_DESKTOP = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+};
 const UA_DM = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -72,7 +78,6 @@ async function getSubtitles(tmdbId, episode) {
     const j = await r.json();
     if (!Array.isArray(j)) { DIAG.push("subs:bad"); return []; }
     DIAG.push("subs:" + j.length);
-    // several field names, to cover whatever shape the host app reads
     return j.map((s) => ({
       url: s.url,
       lang: s.lang,
@@ -119,9 +124,6 @@ async function findSeries(titles, mediaType, season) {
   return best && best.score >= 0.5 ? best : null;
 }
 
-// Episode slugs look like: {name}-episode-16-4k-multi-subtitles
-// Batch posts exist too: ...-episode-34-36-multi-subtitles
-// Returns ALL candidate pages, 4K pages first, exact before ranged.
 async function findEpisodeUrls(seriesUrl, episode) {
   const html = await getText(seriesUrl);
   const re = /href="(https:\/\/donghuaworld\.com\/[^"\/]*-episode-(\d+)(?:-(\d+))?(?:-4k)?-multi-subtitles\/)"/g;
@@ -155,6 +157,8 @@ function extractEmbeds(html) {
     if (!found[u]) { found[u] = 1; out.push(u); }
   };
   let m;
+  const playi = /https?:\/\/playi\.donghuaworld\.com\/[^\s"'<>?&]+/g;
+  while ((m = playi.exec(html))) add(m[0]);
   const dm = /https?:\/\/geo\.dailymotion\.com\/player\/\w+\.html\?video=[\w]+/g;
   while ((m = dm.exec(html))) add(m[0]);
   const dm2 = /https?:\/\/(?:www\.)?dailymotion\.com\/(?:embed\/)?video\/[\w]+/g;
@@ -162,11 +166,9 @@ function extractEmbeds(html) {
   const rb = /https?:\/\/rumble\.com\/embed\/[\w]+\/?/g;
   while ((m = rb.exec(html))) add(m[0]);
 
-  // every iframe / lazy iframe
   const ifr = /<iframe[^>]+(?:src|data-src|data-lazy-src)=["']([^"']+)["']/gi;
   while ((m = ifr.exec(html))) add(m[1]);
 
-  // base64 payloads in value= / data-*= attributes (server selectors)
   const attr = /(?:value|data-[\w-]+)=["']([A-Za-z0-9+/=]{24,})["']/g;
   while ((m = attr.exec(html))) {
     const d = b64decode(m[1]);
@@ -174,10 +176,8 @@ function extractEmbeds(html) {
     if (f) add(f[1]);
     else if (/^https?:\/\//i.test(d.trim())) add(d.trim());
   }
-  // plain URLs in data-* attributes of server buttons
   const du = /data-(?:src|url|embed|link|video|server)[\w-]*=["'](https?:\/\/[^"']+)["']/gi;
   while ((m = du.exec(html))) add(m[1]);
-  // direct playlists anywhere in the page
   const pl = /https?:\\?\/\\?\/[^"'\s<>\\]+?\.m3u8[^"'\s<>\\]*/g;
   while ((m = pl.exec(html))) add(m[0]);
   return out;
@@ -220,13 +220,11 @@ async function expandHls(masterUrl, hdrs) {
       const nm = /NAME="?(\d{3,4})p?"?/.exec(line);
       const hRaw = res ? parseInt(res[2], 10) : nm ? parseInt(nm[1], 10) : 0;
       const wRaw = res ? parseInt(res[1], 10) : 0;
-      // scope/letterboxed video (e.g. 1280x544) is really the 720p tier
       const h = Math.max(hRaw, Math.round((wRaw * 9) / 16));
       if (!h) continue;
       const bw = parseInt((/(?:^|[,:])BANDWIDTH=(\d+)/.exec(line) || [0, 0])[1], 10);
       const avc = /avc1/i.test(line);
       const cur = byHeight[h];
-      // one entry per quality; prefer H.264 (plays everywhere), then bitrate
       if (!cur || (avc && !cur.avc) || (avc === cur.avc && bw > cur.bw)) {
         byHeight[h] = { url: absUrl(masterUrl, next), height: h, bw: bw, avc: avc };
       }
@@ -246,7 +244,7 @@ async function fetchJsonSafe(u, h) {
     const r = await fetch(u, { headers: h });
     const t = await r.text();
     const j = JSON.parse(t);
-    return j && j.qualities ? j : null;
+    return j || null;
   } catch (e) { return null; }
 }
 
@@ -256,9 +254,9 @@ function randHex(n) {
   return s.toUpperCase();
 }
 
-// Build the list of playable links from one metadata response.
 async function linksFromMeta(j, H) {
-  const q = j.qualities, out = [], seenH = {};
+  const q = j && j.qualities, out = [], seenH = {};
+  if (!q) return out;
   try {
     Object.keys(q).forEach((k) => {
       if (!/^\d+$/.test(k)) return;
@@ -291,7 +289,6 @@ async function resolveDailymotion(url, pageUrl) {
   const H = Object.assign({}, UA_DM, { Referer: ref, Origin: BASE, Cookie: "v1st=" + v1 + "; ts=" + ts });
   const plain = `https://www.dailymotion.com/player/metadata/video/${id}`;
 
-  // Same parameters the official embedded player sends.
   const full = plain + "?" + [
     "embedder=" + encodeURIComponent(ref),
     "geo=1",
@@ -310,21 +307,20 @@ async function resolveDailymotion(url, pageUrl) {
   let best = [], bestName = "";
   for (const at of attempts) {
     const j = await fetchJsonSafe(at.url, at.h);
-    if (!j) { DIAG.push(at.name + ":fail"); continue; }
+    if (!j || !j.qualities) { DIAG.push(at.name + ":fail"); continue; }
     const links = await linksFromMeta(j, at.h);
     const hs = links.map((l) => l.height).filter(Boolean).sort((x, y) => x - y);
     DIAG.push(at.name + ":" + (hs.join("/") || "auto"));
     if (maxH(links) > maxH(best) || (!best.length && links.length)) { best = links; bestName = at.name; }
     if (maxH(best) >= 2000) break;
   }
-  // Some private embeds (video=k...) map to a public id (x...); ask for that too.
   if (maxH(best) < 1000) {
     try {
       const j0 = await fetchJsonSafe(full, H);
       const xid = j0 && (j0.id || j0.video_id);
       if (xid && xid !== id) {
         const j = await fetchJsonSafe(`https://www.dailymotion.com/player/metadata/video/${xid}?embedder=${encodeURIComponent(ref)}&dmV1st=${v1}&dmTs=${ts}`, H);
-        if (j) {
+        if (j && j.qualities) {
           const links = await linksFromMeta(j, H);
           DIAG.push("xid:" + (links.map((l) => l.height).filter(Boolean).sort((x, y) => x - y).join("/") || "auto"));
           if (maxH(links) > maxH(best)) { best = links; bestName = "xid"; }
@@ -341,7 +337,6 @@ function hostOf(u) {
   return m ? m[1] : u;
 }
 
-// Rumble: embedJS API returns direct mp4/webm files per quality (+ HLS).
 async function resolveRumble(embed, pageUrl) {
   const id = (/\/embed\/([\w]+)/.exec(embed) || [])[1];
   if (!id) return [];
@@ -374,9 +369,77 @@ async function resolveRumble(embed, pageUrl) {
   return out;
 }
 
-// Best-effort for the site's own player ("Dark Server"): fetch the player
-// page and look for HLS playlists / direct files with quality labels.
+function collectHlsUrls(node, out, seen) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) collectHlsUrls(node[i], out, seen);
+    return;
+  }
+  if (typeof node.url === "string" && node.url && !seen[node.url]) {
+    seen[node.url] = 1;
+    out.push(node.url);
+  }
+  Object.keys(node).forEach((k) => collectHlsUrls(node[k], out, seen));
+}
+
+// Dark Server ("playi.donghuaworld.com"): fetch relay JSON from playing.donghuaworld.com,
+// extract ua.hls (or u.hls), expand master playlist, and fall back to Rumble embed if needed.
+async function resolveDarkServer(embed, pageUrl) {
+  const clean = String(embed || "").split("?")[0].replace(/\/+$/, "");
+  const id = (clean.split("/").pop() || "").trim();
+  const PH = Object.assign({}, UA_DESKTOP, {
+    Referer: PLAYI_BASE + "/",
+    Origin: PLAYI_BASE,
+  });
+  const out = [], seen = {};
+
+  if (id) {
+    const relayUrl = `${RELAY_BASE}?json=1&id=${encodeURIComponent(id)}`;
+    const j = await fetchJsonSafe(relayUrl, PH);
+    if (j && j.ok && j.data) {
+      const d = j.data;
+      const uaObj = (d.ua && Object.keys(d.ua).length) ? d.ua : (d.u || {});
+      const hlsUrls = [], hlsSeen = {};
+      collectHlsUrls(uaObj && uaObj.hls, hlsUrls, hlsSeen);
+      if (!hlsUrls.length && d.u && d.u.hls) {
+        collectHlsUrls(d.u.hls, hlsUrls, hlsSeen);
+      }
+      for (const hlsUrl of hlsUrls) {
+        const list = await expandHls(hlsUrl, PH);
+        list.forEach((l) => {
+          if (!seen[l.url]) {
+            seen[l.url] = 1;
+            l.host = "Dark Server";
+            l.hdrs = PH;
+            l.info = "relay";
+            out.push(l);
+          }
+        });
+      }
+      DIAG.push("dark:" + (out.map((l) => l.height).filter(Boolean).sort((x, y) => x - y).join("/") || (hlsUrls.length ? "hls" : "empty")));
+    } else {
+      DIAG.push("dark:relay_fail");
+    }
+  }
+
+  if (!out.length && id) {
+    const fallbackLinks = await resolveRumble(`https://rumble.com/embed/${id}/`, PLAYI_BASE + "/");
+    fallbackLinks.forEach((l) => {
+      if (!seen[l.url]) {
+        seen[l.url] = 1;
+        l.host = "Dark Server";
+        l.info = "rumble-fallback";
+        out.push(l);
+      }
+    });
+  }
+  return out;
+}
+
 async function resolveGeneric(embed, pageUrl) {
+  if (/playi\.donghuaworld\.com/i.test(embed)) {
+    return await resolveDarkServer(embed, pageUrl);
+  }
   const origin = "https://" + hostOf(embed);
   const H = Object.assign({}, UA, { Referer: pageUrl || BASE + "/" });
   const raw = await getText(embed, H);
@@ -386,7 +449,6 @@ async function resolveGeneric(embed, pageUrl) {
   const push = (l) => { if (!seen[l.url]) { seen[l.url] = 1; l.hdrs = PH; l.host = hostOf(embed); out.push(l); } };
   let m;
 
-  // 1) HLS playlists
   const re = /https?:\/\/[^"'\s<>\\]+?\.m3u8[^"'\s<>\\]*/g;
   const hls = [];
   while ((m = re.exec(html))) if (hls.indexOf(m[0]) < 0) hls.push(m[0]);
@@ -395,7 +457,6 @@ async function resolveGeneric(embed, pageUrl) {
     list.forEach(push);
   }
 
-  // 2) direct files with a quality label, in the common player formats
   const lab = (v) => { const n = parseInt(v, 10); return n ? qualityLabel(n) : String(v); };
   const pat = [
     /["']?(?:file|src|url)["']?\s*:\s*["'](https?:[^"']+\.(?:mp4|webm|m3u8)[^"']*)["']\s*,\s*["']?(?:label|res|quality|size|title)["']?\s*:\s*["']?(\d{3,4})p?["']?/gi,
@@ -411,11 +472,9 @@ async function resolveGeneric(embed, pageUrl) {
     }
   });
 
-  // 3) any other direct video file
   const mp = /https?:\/\/[^"'\s<>\\]+?\.(?:mp4|webm)(?:\?[^"'\s<>\\]*)?/g;
   while ((m = mp.exec(html))) push({ url: m[0], quality: "Direct", height: 0 });
 
-  // diagnostics
   const scripts = [];
   const sr = /<script[^>]+src=["']([^"']+)["']/gi;
   while ((m = sr.exec(raw)) && scripts.length < 3) scripts.push(hostOf(m[1]) + m[1].replace(/^https?:\/\/[^\/]+/, "").slice(0, 40));
@@ -427,6 +486,7 @@ async function resolveGeneric(embed, pageUrl) {
 
 async function resolve(embed, pageUrl) {
   try {
+    if (/playi\.donghuaworld\.com/i.test(embed)) return await resolveDarkServer(embed, pageUrl);
     if (/dailymotion\.com/.test(embed)) return await resolveDailymotion(embed, pageUrl);
     if (/rumble\.com/.test(embed)) return await resolveRumble(embed, pageUrl);
     return await resolveGeneric(embed, pageUrl);
@@ -442,7 +502,6 @@ async function getStreams(tmdbId, mediaType, season, episode) {
   try {
     dbg.push("tmdb=" + tmdbId + " s=" + season + " e=" + episode);
 
-    // Start fetching WeTV subtitles right away, in parallel with everything else.
     const subsP = mediaType === "tv" ? getSubtitles(tmdbId, episode) : Promise.resolve([]);
 
     const titles = await getTitles(tmdbId, mediaType);
@@ -460,7 +519,7 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
     const streams = [];
     let top = 0;
-    let subs = null; // resolved lazily, once the first stream is about to be built
+    let subs = null;
     for (const pageUrl of pages) {
       const embeds = extractEmbeds(await getText(pageUrl));
       DIAG.push("page " + pageUrl.replace(BASE, "") + " embeds[" + embeds.map(hostOf).join(",") + "]");
@@ -482,9 +541,9 @@ async function getStreams(tmdbId, mediaType, season, episode) {
           });
         });
       }
-      if (top >= 1400) break; // got 2K/4K, no need to check other pages
+      if (top >= 1400) break;
     }
-    if (subs === null) subs = await subsP; // keep DIAG complete even when nothing resolved
+    if (subs === null) subs = await subsP;
     if (!streams.length) return [{ name: "DEBUG " + DIAG.join(" | ").slice(0, 1200), title: dbg.concat("no playable streams").join(" > "), url: "https://debug.invalid/", quality: "debug" }];
     streams.push({ name: "INFO " + DIAG.join(" | ").slice(0, 1200), title: DIAG.join(" | ").slice(0, 1200), url: "https://debug.invalid/", quality: "info" });
     return streams;
